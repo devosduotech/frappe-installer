@@ -1,0 +1,38 @@
+# Compatibility matrix
+
+These are the installer's target selections, **not VM-validated deployments**. Candidate checks run on the target using signed APT metadata and a dependency simulation before installation. Repository and application versions can change after this snapshot.
+
+| Ubuntu Server (amd64, Minimal/Full) | Frappe | Python | Node.js | MariaDB | Redis | PDF |
+|---|---|---|---|---|---|---|
+| 24.04 (`noble`) | v15 | uv 3.12 | 22 | Ubuntu 10.11 | Ubuntu 7 | Patched Qt wkhtmltopdf |
+| 24.04 (`noble`) | v16 | uv 3.14 | 24 | MariaDB upstream 11.8 (Noble repo) | Ubuntu 7 | Chromium via Google Chrome Stable |
+| 26.04 (`resolute`) | v15 | uv 3.12 | 22 | Ubuntu 11.8 | Ubuntu 8 | Patched Qt wkhtmltopdf |
+| 26.04 (`resolute`) | v16 | uv 3.14 | 24 | Ubuntu 11.8 | Ubuntu 8 | Chromium via Google Chrome Stable |
+
+Yarn Classic 1.22.22, uv 0.13.10, Bench 5.31.1, Supervisor and Nginx are common to all targets. Node selects the latest patch within the chosen major and verifies upstream SHA-256. Yarn, uv and the patched Qt package have pinned archive hashes. uv checks the managed Python distribution against its build metadata; Ubuntu's system Python is not replaced.
+
+- [Frappe installation requirements](https://docs.frappe.io/framework/user/en/installation), [v15 Python/Node manifests](https://github.com/frappe/frappe/tree/version-15), [v16 manifests](https://github.com/frappe/frappe/tree/version-16): v15 permits Python 3.12 and Node 22; v16 requires Python 3.14 and Node ≥24. Upstream documentation lists MariaDB ≥10.6.6 for v15, 11.8 for v16, and Redis ≥6. The v15 source emits a generic warning for MariaDB ≥10.9; this includes both the 24.04 baseline and the 26.04 11.8 target. Test SQL behavior and restores on both.
+- [Noble](https://archive.ubuntu.com/ubuntu/dists/noble/) and [Resolute](https://archive.ubuntu.com/ubuntu/dists/resolute/) `main`/`universe` amd64 package indexes: Noble base MariaDB 10.11.7 and Redis 7.0.15; Resolute base MariaDB 11.8.6 and Redis 8.0.5. Security revisions differ. Resolute does not use a Noble APT entry or attempt to downgrade to MariaDB 10.11/Redis 7. The [signed upstream 11.8 Noble index](https://dlm.mariadb.com/repo/mariadb-server/11.8/repo/ubuntu/dists/noble/InRelease) is used only on Noble/v16.
+- [wkhtmltopdf packaging 0.12.6.1-3](https://github.com/wkhtmltopdf/packaging/releases/tag/0.12.6.1-3): there is no native Noble/Resolute patched-Qt release; the official Jammy amd64 `.deb` is used after checksum verification and local APT simulation. Both release indexes provide the needed `libssl3`/`libpng16-16` names through t64 packages. Runtime rendering, fonts and local dependencies still need acceptance testing; keep this legacy engine for trusted documents.
+- [Frappe v16 print setup](https://github.com/frappe/frappe/blob/version-16/frappe/utils/print_utils.py) honors `chromium_path`. Use the [signed Google Chrome package repository](https://www.google.com/linuxrepositories/) for a maintained Chromium-based browser instead of an unverified direct browser archive or the Ubuntu Chromium transitional Snap package. Validate **the actual Frappe print flow**, not just the installed binary.
+- Runtime sources: [Node.js distributions](https://nodejs.org/dist/), [Yarn npm package](https://www.npmjs.com/package/yarn/v/1.22.22), [uv releases](https://github.com/astral-sh/uv/releases/tag/0.13.10), [uv Python version management](https://docs.astral.sh/uv/concepts/python-versions/), [Bench v5.31.1](https://github.com/frappe/bench/tree/v5.31.1).
+
+## Standard app refs
+
+| App | Upstream repository | Frappe v15 ref | Frappe v16 ref | Mandatory extras |
+|---|---|---|---|---|
+| ERPNext | [frappe/erpnext](https://github.com/frappe/erpnext) | `version-15` | `version-16` | — |
+| HRMS | [frappe/hrms](https://github.com/frappe/hrms) | `version-15` | `version-16` | ERPNext |
+| India Compliance | [resilient-tech/india-compliance](https://github.com/resilient-tech/india-compliance) | `version-15` | `version-16` | ERPNext |
+| CRM | [frappe/crm](https://github.com/frappe/crm/tree/main) | `main` | `main` | — |
+| Helpdesk | [frappe/helpdesk](https://github.com/frappe/helpdesk/tree/main) | `main` | `main` | Telephony |
+| Telephony (automatic) | [frappe/telephony](https://github.com/frappe/telephony/tree/develop) | `develop` | `develop` | — |
+| Insights | [frappe/insights](https://github.com/frappe/insights/tree/version-3) | `version-3` | `version-3` | — |
+
+Refs and dependencies were checked against upstream READMEs, package metadata and hooks. For example, CRM `main` targets v15/v16 while `develop` targets a newer major; Helpdesk `main` requires Telephony; Insights `version-3` declares Frappe ≥15 and <18. Declared minimum patch versions can advance on independently moving branches. The installer verifies remote refs, resolves the dependency graph and rejects incompatible declared versions before app installation; this is not evidence that every combination works.
+
+Business Connect is v16 + CRM + the supplied private or public app; ERPNext/HRMS are not included. That custom app must declare dependencies compatible with this profile. Custom code and packages are not certified by this matrix.
+
+## Deployment decisions
+
+The Bash and role baselines informed the ordering (Redis before site hooks, then apps, assets and migration), early version checks, protected site config, root-owned Supervisor/Nginx files, Nginx log format, Socket.IO Unix socket, trusted-origin policy and local health probes. OSDuo uses an isolated uv runtime on both releases, an explicit one-site virtual host, a socket-authenticated root with a schema-scoped temporary provisioning account, and a real ACME webroot instead of internal CA or inventory-specific network settings. No part of the earlier deployment tooling is loaded at runtime.

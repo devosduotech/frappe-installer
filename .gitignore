@@ -1,0 +1,35 @@
+# Internal development references
+/references/
+
+# Credentials and secrets
+.env
+.env.*
+!.env.example
+/secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+*.kdbx
+.git-credentials
+.netrc
+.my.cnf
+site_config.json
+common_site_config.json
+*.sql
+*.sql.gz
+*.tar.gz
+
+# Installation logs
+*.log
+/logs/
+/frappe-bench/
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
+*~
+
+# Local development configuration
+/.opencode/
