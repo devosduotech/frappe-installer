@@ -35,8 +35,10 @@ mock_root_owner() {
 
 bash -n "$INSTALLER"
 bash -n "$ROOT/tests/validate.sh"
+bash -n "$ROOT/tests/integration-bootstrap.sh"
 "${SHELLCHECK:-shellcheck}" "$INSTALLER"
 "${SHELLCHECK:-shellcheck}" "$ROOT/tests/validate.sh"
+"${SHELLCHECK:-shellcheck}" "$ROOT/tests/integration-bootstrap.sh"
 pass 'Bash syntax and ShellCheck'
 
 python3 - "$INSTALLER" <<'PY'
@@ -257,7 +259,7 @@ has "$WORK/prompts" 'Duplicate repositories are not allowed'
 row "$WORK/plan" 'Custom app: replacement_app' main
 reject bash "$INSTALLER" --plan --target 22.04 >/dev/null
 reject bash "$INSTALLER" --target 24.04 >/dev/null
-expect test "$(bash "$INSTALLER" --version)" = 1.0.0-rc.3
+expect test "$(bash "$INSTALLER" --version)" = 1.0.0-rc.4
 expect test "$(find "$WORK/alone" -mindepth 1 | wc -l)" -eq 1
 pass 'Standalone, ERPNext/HRMS, Business Connect and multiple custom plan paths; no installer side effects'
 
@@ -292,7 +294,7 @@ for group in Platform 'Site configuration' Applications 'Runtime components' 'Re
     grep -Fxq -- "$group" "$WORK/plan"
 done
 has "$WORK/plan" ' OSDuo Frappe Installer'
-has "$WORK/plan" 'Version 1.0.0-rc.3 | '
+has "$WORK/plan" 'Version 1.0.0-rc.4 | '
 has "$WORK/plan" '  4. OSDuo Business Connect (v16 only)'
 has "$WORK/plan" '  5. Custom application selection'
 has "$WORK/prompts" 'Invalid selection. Business Connect requires Frappe v16.'
@@ -447,8 +449,135 @@ run_pty("dumb", False, "hidden.log", secrets_code, (
     (b"GitHub PAT (hidden)", b"dummy_tty_token_0000000000"),
     (b"GitHub HTTPS repository URL", b"https://github.com/example-org/fixture-secret-repo"),
 ))
+detached = '''source "$1"
+LOG=$2
+app_at() { (cd "$1"; shift; "$@"); }
+provision_at / 5s bash -c '
+    [[ $FRAPPE_DOCKER_BUILD == 1 && $CI == 1 && $GIT_TERMINAL_PROMPT == 0 ]] || exit 2
+    grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status || exit 3
+    if ( : </dev/tty ) 2>/dev/null; then exit 4; fi
+    if IFS= read -r ignored; then exit 5; fi
+' </dev/null
+pass "Detached command has no input, tty or privilege escalation."
+'''
+assert b"Detached command has no input, tty or privilege escalation." in run_pty(
+    "dumb", False, "detached.log", detached
+)
 PY
-pass 'TTY-only colour, NO_COLOR, TERM=dumb, plain logs and hidden credential/URL prompts'
+pass 'TTY presentation, hidden credentials and provisioning detached from terminal'
+
+python3 "$ROOT/tests/bootstrap_contract.py" "$INSTALLER" "$WORK"
+if [[ -n ${OSDUO_UPSTREAM_DIR:-} ]]; then
+    python3 "$ROOT/tests/bootstrap_contract.py" "$INSTALLER" "$WORK" "$OSDUO_UPSTREAM_DIR"
+fi
+
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    LOG=$WORK/safe.log STEP='[10/14] Redis and site creation'
+    shell_failure() {
+        printf 'ERROR 1045 (28000): private SQL credential abc123\n'
+        printf 'RuntimeError: https://github.com/example-org/private-fixture and abc123\n'
+        return 42
+    }
+    rc=0
+    diagnostic_cmd 'Fixture command' shell_failure > "$WORK/safe.out" || rc=$?
+    expect test "$rc" = 42
+    has "$LOG" 'ERROR 1045 (28000):'
+    has "$LOG" 'Exception: RuntimeError'
+    has "$WORK/safe.out" 'Fixture command (exit 42)'
+    reject has "$LOG" abc123
+    reject has "$LOG" private-fixture
+    reject has "$WORK/safe.out" abc123
+
+    APP_USER=$(id -un) BENCH_DIR=$WORK SITE=fixture.example.org DB_NAME=fixture DB_SOCKET=/fake.sock VERSION=15
+    install() { command install -d -m 0700 "${*: -1}"; }
+    provision_at() {
+        IFS= read -r _ && IFS= read -r _ || return 92
+        printf 'fixture temporary credential\n' > "$TMP/bootstrap/client"
+        printf 'OSDUO exception TypeError\nOSDUO frame installer.py:108 _new_site\n' >&2
+        printf 'abc123 https://github.com/example-org/private-fixture\n'
+        return "${BOOT_RETURN:-0}"
+    }
+    for mode in 0 23; do
+        TMP=$WORK/bootstrap-$mode
+        mkdir "$TMP"
+        if (SITE_DB_PASSWORD='abc123'; ADMIN_PASSWORD='dummy-admin'; BOOT_RETURN=$mode; bootstrap_site) > "$WORK/safe.out"; then
+            expect test "$mode" = 0
+        else
+            expect test "$mode" = 23
+            has "$WORK/safe.out" 'Frappe bootstrap failed (TypeError, exit 23)'
+            has "$LOG" 'input=0 bootstrap=23 diagnostic=0'
+        fi
+        expect test ! -e "$TMP/bootstrap"
+        expect test ! -e "$TMP/bootstrap.diagnostic"
+    done
+    TMP=$WORK/bootstrap-filter
+    mkdir "$TMP"
+    if (
+        SITE_DB_PASSWORD=abc123 ADMIN_PASSWORD=dummy-admin
+        safe_diagnostics() { cat >/dev/null; return 73; }
+        bootstrap_site
+    ) > "$WORK/safe.out"; then fail 'Diagnostic pipeline failure was ignored'; fi
+    has "$WORK/safe.out" 'subprocess or diagnostic failure, exit 73'
+    has "$LOG" 'input=0 bootstrap=0 diagnostic=73'
+    expect test ! -e "$TMP/bootstrap"
+    expect test ! -e "$TMP/bootstrap.diagnostic"
+    reject has "$LOG" abc123
+    reject has "$LOG" private-fixture
+)
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    app_at() { (cd "$1"; shift; "$@"); }
+    rc=0
+    provision_at "$WORK" 0.2s bash -c 'sleep 10' </dev/null || rc=$?
+    expect test "$rc" = 124
+)
+pass 'Sanitized diagnostics, pipeline and timeout exit propagation, bootstrap scratch cleanup'
+
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    LOG=$WORK/sql-fixture.log TMP=$WORK APP_USER=fixture DB_SOCKET=/fixture.sock
+    db_root() {
+        if [[ ${1-} == -e ]]; then printf '0\n'; return 0; fi
+        local sql
+        sql=$(cat)
+        [[ $sql == CREATE\ USER* && $sql != *'die '* ]] || return 91
+        printf 'ERROR 1064 (42000): secret SQL detail\n' >&2
+        return 1
+    }
+    if (create_database) > "$WORK/sql-fixture.out"; then fail 'Database provisioning advanced after root SQL failure'; fi
+    has "$WORK/sql-fixture.out" 'Could not create temporary MariaDB administrator'
+    reject has "$WORK/sql-fixture.out" 'Provision scoped site database'
+    reject has "$LOG" 'secret SQL detail'
+    expect test ! -e "$TMP/maria.cnf"
+)
+pass 'Root provisioning SQL failure stops before temporary client creation'
+
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    ORDER=(erpnext hrms india_compliance)
+    declare -A ON_SITE=([erpnext]=yes [hrms]=yes [india_compliance]=yes)
+    declare -A APP_SOURCE=([erpnext]=/fake/erpnext [hrms]=/fake/hrms [india_compliance]=/fake/india_compliance)
+    BENCH_DIR=$WORK APP_HOME=$WORK IMPORTS=$WORK/imports SITE=fixture.example.org LOG=$WORK/app-install.log
+    check_app_constraints() { return 0; }
+    app_at() {
+        if [[ $2 == find ]]; then printf 'sites/assets/frappe/dist/fixture.css\n'; fi
+    }
+    provision_at() { return 0; }
+    site_check() { printf 'verified %s\n' "$*" >> "$WORK/app-order"; }
+    install_bench_command() {
+        printf '%s\n' "$1" >> "$WORK/app-order"
+    }
+    install_apps >/dev/null
+    expect test "$(head -n 5 "$WORK/app-order")" = \
+        $'Prepare dependencies for erpnext\nPrepare dependencies for hrms\nPrepare dependencies for india_compliance\nInvalidate module cache after Bench registration\nInstall erpnext on site'
+    has "$WORK/app-order" 'verified frappe erpnext hrms india_compliance'
+)
+pass 'Dependencies and module cache refresh precede site app installation'
 
 (
     # shellcheck source=install.sh
@@ -551,7 +680,7 @@ PY
         if [[ ${DB_FAULT:-} == "$label" ]]; then printf '%s\n' "$bad"; else printf '%s\n' "$good"; fi
     }
     runuser() {
-        [[ $* == "-u mysql -- test -r $DB_CONFIG" && $(stat -c %a "$DB_CONFIG") == 644 &&
+        [[ $* == "-u mysql -- bash -c "* && ${*: -1} == "$DB_CONFIG" && $(stat -c %a "$DB_CONFIG") == 644 &&
             ${READ_DENIED:-n} == n ]] || return 1
         printf 'mysql reads\n' >> "$WORK/db.calls"
     }

@@ -2,7 +2,7 @@
 
 An interactive, standalone Bash installer for Frappe Framework v15 and v16 on **fresh, dedicated Ubuntu Server 24.04 or 26.04 LTS amd64 VMs**. It sets up one site with MariaDB, Bench-managed Redis, Supervisor and Nginx. ERPNext and other apps are optional.
 
-**Current release candidate:** v1.0.0-rc.3. T01 Attempt 2 confirmed the earlier fixes but failed on an incorrect MariaDB root authentication check. RC.3 corrects that check and adds a numbered, credential-safe terminal interface. **T01 Attempt 3 on a clean VM is pending.** Do not use the installer to upgrade, repair, or add a site to an existing server.
+**Current release candidate:** v1.0.0-rc.4. T01 Attempt 3 passed MariaDB socket authentication and Bench initialization but failed during Frappe site bootstrap. RC.4 fixes the bootstrap invocation, prevents premature Bench service restarts, and records sanitized failure diagnostics. **T01 Attempt 4 on a clean VM is pending.** Do not use the installer to upgrade, repair, or add a site to an existing server.
 
 | Profile | What goes on the site |
 |---|---|

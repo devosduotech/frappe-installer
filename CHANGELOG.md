@@ -1,6 +1,15 @@
 # Changelog
 
-## v1.0.0-rc.3 — T01 Attempt 3 pending
+## v1.0.0-rc.4 — T01 Attempt 4 pending
+
+- Pass an explicit empty `install_apps` list to Frappe bootstrap, and validate the completed schema, site database identity, Administrator credential, registered app and scheduler state.
+- Keep SQL import passwords in a short-lived `0600` MariaDB defaults file. Check both v15/v16 signatures and positional/keyword bindings; leave MariaDB root authentication unchanged.
+- Suppress premature Bench reloads with its provisioning environment. Detach installation commands from the terminal, block privilege elevation for app provisioning, and bound commands that could otherwise wait for input.
+- Record safe exception types, traceback frames, SQL error codes, operation names, and exit statuses without preserving raw credential-bearing output. Extend Nginx/public/private file and realtime socket checks.
+- Refresh Frappe's cached module map after registering Bench packages and before running ERPNext or other app installation hooks. Test web-user ACL access by opening the file, not by querying the mode.
+- Add fixture, upstream-source and disposable container tests; retain the T01 VM acceptance requirement.
+
+## v1.0.0-rc.3 — T01 Attempt 3 failed at bootstrap
 
 - Replace the `@@external_user` requirement with credential-free Unix socket login, effective identity, plugin and `mysql.global_priv` checks, plus a timed unprivileged rejection probe. Accept the distribution's disabled native-password fallback without changing the root account.
 - Add nine configuration sections, vertically listed choices, field-specific retries, aligned summaries, 14 execution stages and TTY-only status colours. Plans and logs do not echo secrets or private GitHub repository URLs.

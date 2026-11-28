@@ -7,7 +7,7 @@ export LC_ALL=C
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset CDPATH ENV BASH_ENV
 
-RELEASE=1.0.0-rc.3
+RELEASE=1.0.0-rc.4
 UV_VERSION=0.13.10
 UV_SHA=bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
 BENCH_VERSION=5.31.1
@@ -95,6 +95,42 @@ plain_log() {
     sed -E $'s/\033\\][^\a\033]*(\a|\033\\\\)//g; s/\033\\[[0-?]*[ -/]*[@-~]//g; s/[\001-\010\013-\037\177]//g'
 }
 host_cmd() { NO_COLOR=1 "$@" 2>&1 | plain_log >> "$LOG"; }
+# Never forward raw output from credential-bearing commands or custom app code.
+# Accept only structural diagnostics; never retain source lines or exception messages.
+safe_diagnostics() {
+    /usr/bin/awk '
+        count >= 120 { next }
+        match($0, /^OSDUO (exception [A-Za-z_][A-Za-z0-9_]*|reason [a-z][a-z0-9_]*|frame [A-Za-z0-9_.-]+:[0-9]+ [A-Za-z0-9_<>]+|database-code [0-9]+)$/) {
+            print; count++; next
+        }
+        match($0, /^[[:space:]]*ERROR [0-9]+ \([A-Z0-9]+\):/) {
+            print "MariaDB diagnostic: " substr($0, RSTART, RLENGTH); count++; next
+        }
+        $0 ~ /^Traceback \(most recent call last\):$/ { print; count++; next }
+        match($0, /^[[:space:]]*File "[^"]+\/[A-Za-z0-9_.-]+", line [0-9]+, in [A-Za-z0-9_<>]+$/) {
+            frame=$0; sub(/^[[:space:]]*File "[^"]*\//, "", frame)
+            split(frame, parts, /", line |, in /)
+            print "Frame: " parts[1] ":" parts[2] " " parts[3]; count++; next
+        }
+        match($0, /^ModuleNotFoundError: No module named \047[A-Za-z_][A-Za-z0-9_.]*\047$/) {
+            print; count++; next
+        }
+        match($0, /^[A-Za-z_][A-Za-z0-9_.]*(Error|Exception):/) {
+            print "Exception: " substr($0, 1, RLENGTH-1); count++; next
+        }
+        /authentication failed|Permission denied|password is required|terminal is required/ {
+            print "Authentication, permission or unexpected prompt error."; count++; next
+        }
+    '
+}
+diagnostic_cmd() {
+    local operation=$1 rc
+    shift
+    printf 'Operation: %s (%s)\n' "$operation" "$STEP" >> "$LOG" || return 1
+    if "$@" 2>&1 | safe_diagnostics >> "$LOG"; then return 0; else rc=$?; fi
+    say "FAIL  $operation (exit $rc). See the restricted log for sanitized diagnostics."
+    return "$rc"
+}
 fetch_https() { curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 600 "$@"; }
 
 # Apply intentional modes rather than inheriting the credential-safe umask.
@@ -110,8 +146,16 @@ write_config() {
     fi
 }
 root_config() { write_config "$1" "$2" 0 0; }
-readable_by() {
-    runuser -u "$1" -- test -r "$2" || die "Service account $1 cannot read $2."
+open_file_as() {
+    # Check the open syscall itself (test -r may disagree with ACLs on overlayfs).
+    # shellcheck disable=SC2016
+    runuser -u "$1" -- bash -c 'exec 3<"$1"' bash "$2" 2>/dev/null
+}
+readable_by() { open_file_as "$1" "$2" || die "Service account $1 cannot read $2."; }
+protected_file() {
+    local file=$1
+    [[ -f $file && ! -L $file && $(stat -c %a "$file") == 600 ]] &&
+        ! open_file_as www-data "$file"
 }
 
 is_os_root() { (( EUID == 0 )); }
@@ -557,7 +601,7 @@ start_log() {
     chmod 0711 "$TMP"
     say "OSDuo $RELEASE: Ubuntu $TARGET, Frappe v$VERSION, $SITE; private repository URLs are omitted."
 }
-apt_do() { host_cmd apt-get -o DPkg::Lock::Timeout=90 "$@"; }
+apt_do() { host_cmd timeout --kill-after=30s 30m apt-get -o DPkg::Lock::Timeout=90 "$@" </dev/null; }
 package_status() { dpkg-query -W -f='${db:Status-Status}' -- "$1" 2>/dev/null; }
 package_installed() { [[ $(package_status "$1") == installed ]]; }
 apt_candidate() {
@@ -671,6 +715,7 @@ start_qemu_agent() {
 }
 package_setup() {
     export DEBIAN_FRONTEND=noninteractive
+    export NEEDRESTART_MODE=l
     apt_do -o APT::Update::Error-Mode=any update
     apt_install ca-certificates curl git gpg python3 python3-apt
     install -d -m 0700 -o root -g root "$TMP/gnupg"
@@ -834,8 +879,20 @@ app_at() {
         PATH="$APP_PATH" LANG=C.UTF-8 UV_NO_MODIFY_PATH=1 GIT_TERMINAL_PROMPT=0 \
         bash -c 'umask 077; cd -- "$1" && shift && exec "$@"' bash "$dir" "$@" 9>&-
 }
-bench() { app_at "$BENCH_DIR" "$APP_HOME/.local/bin/bench" "$@"; }
-quiet_bench() { bench "$@" </dev/null >/dev/null 2>&1; }
+# Bench 5.31.1's supported image-build environment bypasses Supervisor reload,
+# including the unconditional init path. No controlling terminal or elevation.
+provision_at() {
+    local directory=$1 limit=$2
+    shift 2
+    app_at "$directory" setsid --wait timeout --kill-after=15s "$limit" \
+        setpriv --no-new-privs env CI=1 NO_COLOR=1 FRAPPE_DOCKER_BUILD=1 \
+        GIT_TERMINAL_PROMPT=0 UV_NO_PROGRESS=1 "$@"
+}
+install_bench_command() {
+    local operation=$1
+    shift
+    diagnostic_cmd "$operation" provision_at "$BENCH_DIR" 30m "$APP_HOME/.local/bin/bench" "$@" </dev/null
+}
 install_runtimes() {
     local node_base node_archive sha version bin
     install -d -m 0755 -o root -g root "$RUNTIME" "$RUNTIME"/{bin,node,yarn}
@@ -941,8 +998,8 @@ git_fetch() {
     local -a config=(-c credential.helper= -c credential.useHttpPath=true -c http.followRedirects=false
                      -c http.sslVerify=true -c core.hooksPath=/dev/null -c protocol.file.allow=never)
     [[ -z $helper ]] || config+=(-c "credential.helper=$helper")
-    app_at "$APP_HOME" env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-        timeout 240 git "${config[@]}" "$@"
+    provision_at "$APP_HOME" 4m env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+        git "${config[@]}" "$@" </dev/null
 }
 remote_revision() {
     local helper=$1 url=$2 ref=$3 out head tag peeled
@@ -1243,7 +1300,7 @@ init_bench() {
         die 'The Frappe release branch is not accessible.'
     pass "Frappe Framework reference verified at ${rev:0:12}."
     info 'Initializing Bench. Detailed output is in the restricted log.'
-    host_cmd app_at "$APP_HOME" "$APP_HOME/.local/bin/bench" init --no-backups --skip-assets \
+    host_cmd provision_at "$APP_HOME" 30m "$APP_HOME/.local/bin/bench" init --no-backups --skip-assets \
         --frappe-path https://github.com/frappe/frappe.git --frappe-branch "version-$VERSION" \
         --python "$APP_PYTHON" "$BENCH_DIR" </dev/null
     SITE_DIR=$BENCH_DIR/sites/$SITE
@@ -1262,7 +1319,8 @@ c = json.loads(p.read_text())
 c.update(redis_cache="redis://127.0.0.1:13000", redis_queue="redis://127.0.0.1:11000",
          redis_socketio="redis://127.0.0.1:11000", socketio_uds=socket,
          webserver_host="127.0.0.1", webserver_port=8000, gunicorn_workers=int(web),
-         background_workers=int(workers), default_site=site)
+         background_workers=int(workers), default_site=site,
+         restart_supervisor_on_update=False, restart_systemd_on_update=False)
 if chrome:
     c["chromium_path"] = chrome
 t = p.with_suffix(".tmp")
@@ -1300,7 +1358,7 @@ stdout_logfile_backups=2
 CONF
 }
 redis_ready() {
-    [[ $(redis-cli -h 127.0.0.1 -p "$1" ping 2>/dev/null) == PONG ]]
+    [[ $(timeout 4s redis-cli -h 127.0.0.1 -p "$1" ping 2>/dev/null) == PONG ]]
 }
 retry() {
     local count=$1 delay=$2; shift 2
@@ -1355,97 +1413,214 @@ create_database() {
     [[ $(db_root -e "SELECT (SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='$DB_NAME')+(SELECT COUNT(*) FROM mysql.user WHERE User IN ('$DB_NAME','$proposed'))") == 0 ]] ||
         die 'Database identity collision; refusing to overwrite.'
     DB_ADMIN=$proposed
-    db_root >/dev/null 2>&1 <<SQL || die 'Could not create temporary MariaDB administrator.'
+    if ! diagnostic_cmd 'Create temporary MariaDB administrator' db_root <<SQL
 CREATE USER '$DB_ADMIN'@'localhost' IDENTIFIED BY '$DB_ADMIN_PASSWORD';
 GRANT CREATE USER ON *.* TO '$DB_ADMIN'@'localhost';
 GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_ADMIN'@'localhost' WITH GRANT OPTION;
 SQL
+    then
+        die 'Could not create temporary MariaDB administrator.'
+    fi
     printf '[client]\nuser=%s\npassword=%s\nprotocol=socket\nsocket=%s\n' "$DB_ADMIN" "$DB_ADMIN_PASSWORD" "$DB_SOCKET" > "$TMP/maria.cnf"
     unset DB_ADMIN_PASSWORD
-    /usr/bin/mariadb --defaults-file="$TMP/maria.cnf" --batch >/dev/null 2>&1 <<SQL ||
+    if ! diagnostic_cmd 'Provision scoped site database' timeout --kill-after=2s 20s /usr/bin/env -i LC_ALL=C \
+        /usr/bin/mariadb --defaults-file="$TMP/maria.cnf" --skip-reconnect --batch <<SQL
 CREATE DATABASE \`$DB_NAME\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 CREATE USER '$DB_NAME'@'localhost' IDENTIFIED BY '$SITE_DB_PASSWORD';
 GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_NAME'@'localhost';
 SQL
+    then
+        rm -f -- "$TMP/maria.cnf"
         die 'Temporary MariaDB administrator could not provision the new site database.'
+    fi
     rm -- "$TMP/maria.cnf"
     drop_db_admin || die 'Could not verify removal of the temporary database administrator.'
+    [[ $(db_root -e "SELECT COUNT(*) FROM mysql.global_priv WHERE User='$DB_NAME'" 2>/dev/null) == 1 &&
+       $(db_root -e "SELECT COUNT(*) FROM mysql.global_priv WHERE User='$DB_NAME' AND Host='localhost'" 2>/dev/null) == 1 ]] ||
+        die 'Site database account is not scoped exclusively to localhost.'
     say 'PASS  Temporary database administrator removed and verified.'
 }
-bootstrap_site() {
-    local script
-    script=$(cat <<'PY'
-import os, sys, tempfile
-import frappe
-import frappe.database
-from frappe.installer import _new_site
-
-site, db, major, temporary, socket = sys.argv[1:]
-password = sys.stdin.readline().rstrip("\n")
-administrator = sys.stdin.readline().rstrip("\n")
-assert password and administrator
+guarded_python_header() {
+    cat <<'PY'
+import os, re, sys, traceback
 os.umask(0o077)
 
-# Upstream's bootstrap SQL import otherwise puts the site password in mysql argv.
-# Use the upstream command builder without a password and a short-lived client file.
-with tempfile.NamedTemporaryFile(mode="w", dir=temporary, encoding="ascii") as client:
-    client.write(f"[client]\npassword={password}\n")
-    client.flush()
-    original = frappe.database.get_command
+# Do not retain arbitrary output, trace source, exception messages, or locals.
+# Use a separate non-inheritable descriptor for deliberately selected diagnostics.
+report = os.fdopen(os.dup(1), "w", encoding="ascii", errors="backslashreplace", buffering=1)
+with open(os.devnull, "wb") as sink:
+    os.dup2(sink.fileno(), 1)
+    os.dup2(sink.fileno(), 2)
 
-    def with_client_file(*args, **kwargs):
-        if kwargs.pop("password", None) != password:
-            raise RuntimeError("Unexpected bootstrap database client credentials")
-        binary, options, name = original(*args, **kwargs)
-        return binary, ["--defaults-file=" + client.name, *options], name
+class ContractError(Exception):
+    pass
 
-    frappe.database.get_command = with_client_file
-    extra = {"db_user": db} if major == "16" else {}
-    frappe.init(site, new_site=True)
+def require(ok, reason):
+    if not ok:
+        raise ContractError(reason)
+
+def guarded(operation):
     try:
-        _new_site(db_name=db, site=site, db_password=password, admin_password=administrator,
-                  db_type="mariadb", db_host="localhost", db_socket=socket, setup_db=False, **extra)
+        operation()
+    except BaseException as exc:
+        print("OSDUO exception", type(exc).__name__, file=report)
+        if type(exc) is ContractError:
+            print("OSDUO reason", exc.args[0], file=report)
+        for frame, line in traceback.walk_tb(exc.__traceback__):
+            file = os.path.basename(frame.f_code.co_filename)
+            if file == "<string>":
+                file = "installer-bootstrap.py"
+            name = frame.f_code.co_name
+            if re.fullmatch(r"[A-Za-z0-9_.-]+", file) and re.fullmatch(r"[A-Za-z0-9_<>]+", name):
+                print(f"OSDUO frame {file}:{line} {name}", file=report)
+        if type(exc).__module__.startswith(("pymysql.", "MySQLdb.", "mariadb.")) and exc.args:
+            if type(exc.args[0]) is int and 1000 <= exc.args[0] <= 9999:
+                print("OSDUO database-code", exc.args[0], file=report)
+        sys.exit(1)
+PY
+}
+site_contract_program() {
+    cat <<'PY'
+def validate_site(site, db, socket, apps, administrator=None):
+    import json, pathlib, stat
+    import frappe
+    from frappe.utils.scheduler import is_scheduler_disabled
+
+    for path in (pathlib.Path("common_site_config.json"), pathlib.Path(site) / "site_config.json"):
+        st = path.lstat()
+        require(stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600 and st.st_uid == os.getuid(),
+                "unsafe_site_config_permissions")
+    config = json.loads((pathlib.Path(site) / "site_config.json").read_text())
+    require(config["db_name"] == db and config.get("db_user", db) == db and config["db_password"]
+            and "admin_password" not in config and "root_password" not in config,
+            "unexpected_site_database_config")
+    require(config["db_type"] == "mariadb" and config["db_host"] == "localhost" and config["db_socket"] == socket,
+            "unexpected_site_database_transport")
+    frappe.init(site)
+    try:
+        frappe.connect()
+        require(tuple(frappe.db.sql("SELECT DATABASE(), CURRENT_USER()")[0]) == (db, db + "@localhost"),
+                "unexpected_site_database_identity")
+        required = {"__Auth", "__global_search", "__UserSettings", "tabDocType", "tabUser",
+                    "tabSingles", "tabRole", "tabScheduled Job Type"}
+        require(required <= set(frappe.db.get_tables()), "incomplete_frappe_schema")
+        require(frappe.db.get_value("User", "Administrator", "enabled") == 1, "administrator_missing_or_disabled")
+        require(set(apps) == set(frappe.get_installed_apps()), "unexpected_installed_apps")
+        if administrator is not None:
+            from frappe.utils.password import check_password
+            require(is_scheduler_disabled(verbose=False), "scheduler_enabled_during_bootstrap")
+            require(check_password("Administrator", administrator) == "Administrator",
+                    "administrator_password_verification_failed")
     finally:
         frappe.destroy()
 PY
-)
+}
+bootstrap_program() {
+    guarded_python_header
+    site_contract_program
+    cat <<'PY'
+def bootstrap():
+    import inspect, tempfile
+    import frappe
+    import frappe.database
+    from frappe.installer import _new_site
+
+    site, db, major, temporary, socket = sys.argv[1:]
+    password = sys.stdin.readline().rstrip("\n")
+    administrator = sys.stdin.readline().rstrip("\n")
+    require(re.fullmatch(r"[0-9a-f]{64}", password) and administrator, "missing_bootstrap_credentials")
+    require(major in ("15", "16") and str(frappe.__version__).split(".")[0] == major,
+            "unexpected_frappe_version")
+    options = dict(db_name=db, site=site, db_password=password, admin_password=administrator,
+                   db_type="mariadb", db_host="localhost", db_socket=socket, setup_db=False,
+                   install_apps=[])
+    if major == "16":
+        options["db_user"] = db
+    inspect.signature(_new_site).bind(**options)
+    original = frappe.database.get_command
+    signature = inspect.signature(original)
+    require({"user", "password", "socket", "db_name", "dump"} <= signature.parameters.keys(),
+            "unsupported_database_command_signature")
+    require(not os.path.lexists(site), "site_directory_already_exists")
+
+    # Both versions build a shell import command; keep --password out of it.
+    # `--defaults-file` must be the first argv option, after the binary.
+    with tempfile.NamedTemporaryFile(mode="w", dir=temporary, encoding="ascii") as client:
+        client.write(f"[client]\nprotocol=socket\npassword={password}\n")
+        client.flush()
+
+        def with_client_file(*args, **kwargs):
+            bound = signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            values = bound.arguments
+            require(values["password"] == password and values["user"] == db and
+                    values["socket"] == socket and values["db_name"] == db and not values["dump"],
+                    "unexpected_bootstrap_database_client_arguments")
+            values["password"] = None
+            binary, cli, name = original(*bound.args, **bound.kwargs)
+            require(binary and os.path.realpath(binary) == "/usr/bin/mariadb" and
+                    not any(arg.startswith(("--password", "--defaults", "--no-defaults")) for arg in cli),
+                    "unexpected_database_client_command")
+            return "/usr/bin/mariadb", ["--defaults-file=" + client.name, *cli], name
+
+        frappe.database.get_command = with_client_file
+        try:
+            frappe.init(site, new_site=True)
+            _new_site(**options)
+        finally:
+            frappe.database.get_command = original
+            frappe.destroy()
+    validate_site(site, db, socket, ["frappe"], administrator)
+
+guarded(bootstrap)
+PY
+}
+bootstrap_site() {
+    local script rc reason
+    script=$(bootstrap_program)
     install -d -m 0700 -o "$APP_USER" -g "$APP_USER" "$TMP/bootstrap"
-    # No credentials in argv, environment or retained output.
-    printf '%s\n' "$SITE_DB_PASSWORD" "$ADMIN_PASSWORD" |
-        app_at "$BENCH_DIR/sites" ../env/bin/python -c "$script" "$SITE" "$DB_NAME" "$VERSION" "$TMP/bootstrap" "$DB_SOCKET" \
-        >/dev/null 2>&1 || die 'Frappe bootstrap failed; site or database may already exist.'
+    # PIPESTATUS preserves a producer failure even when Python exits successfully.
+    local -a status
+    if printf '%s\n' "$SITE_DB_PASSWORD" "$ADMIN_PASSWORD" |
+        provision_at "$BENCH_DIR/sites" 15m ../env/bin/python -c "$script" "$SITE" "$DB_NAME" "$VERSION" "$TMP/bootstrap" "$DB_SOCKET" \
+        2>&1 | safe_diagnostics > "$TMP/bootstrap.diagnostic"; then
+        status=("${PIPESTATUS[@]}")
+    else
+        status=("${PIPESTATUS[@]}")
+    fi
     unset SITE_DB_PASSWORD ADMIN_PASSWORD
     rm -rf -- "$TMP/bootstrap"
-    site_check frappe || die 'Frappe bootstrap did not produce a usable site.'
+    if (( status[0] || status[1] || status[2] )); then
+        rc=${status[1]}
+        (( rc != 0 )) || rc=${status[0]}
+        (( rc != 0 )) || rc=${status[2]}
+        printf 'Bootstrap failure at %s (input=%s bootstrap=%s diagnostic=%s)\n' "$STEP" "${status[@]}" >> "$LOG"
+        if [[ -s $TMP/bootstrap.diagnostic ]]; then
+            cat "$TMP/bootstrap.diagnostic" >> "$LOG"
+        else
+            printf '%s\n' 'No structured diagnostic returned (raw output not retained).' >> "$LOG"
+        fi
+        reason=$(awk '$1=="OSDUO" && $2=="exception" && !seen++ {print $3}' "$TMP/bootstrap.diagnostic")
+        rm -f -- "$TMP/bootstrap.diagnostic"
+        die "Frappe bootstrap failed (${reason:-subprocess or diagnostic failure}, exit $rc). See the restricted log."
+    fi
+    rm -f -- "$TMP/bootstrap.diagnostic"
+    pass 'Frappe schema, installed app, Administrator login and inactive scheduler verified.'
 }
 site_check() {
-    app_at "$BENCH_DIR/sites" ../env/bin/python - "$SITE" "$DB_NAME" "$DB_SOCKET" "$@" >/dev/null 2>&1 <<'PY'
-import json, pathlib, stat, sys
-import frappe
-
-site, database, socket, *apps = sys.argv[1:]
-path = pathlib.Path(site) / "site_config.json"
-assert stat.S_IMODE(path.stat().st_mode) == 0o600 and not path.is_symlink()
-config = json.loads(path.read_text())
-assert config["db_name"] == database and config.get("db_user", database) == database
-assert config["db_type"] == "mariadb" and config["db_host"] == "localhost" and config["db_socket"] == socket
-assert config["db_password"]
-frappe.init(site)
-try:
-    frappe.connect()
-    assert frappe.db.sql("SELECT DATABASE()")[0][0] == database
-    assert frappe.db.exists("User", "Administrator")
-    assert set(apps) == set(frappe.get_installed_apps())
-finally:
-    frappe.destroy()
-PY
+    local script
+    script=$(guarded_python_header; site_contract_program; printf '%s\n' \
+        'guarded(lambda: validate_site(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]))')
+    diagnostic_cmd 'Frappe site validation' provision_at "$BENCH_DIR/sites" 2m \
+        ../env/bin/python -c "$script" "$SITE" "$DB_NAME" "$DB_SOCKET" "$@" </dev/null
 }
 
 check_app_constraints() {
     local -a paths=("$BENCH_DIR/apps/frappe" frappe)
     local app
     for app in "${ORDER[@]}"; do paths+=("${APP_SOURCE[$app]}" "$app"); done
-    app_at "$BENCH_DIR" "$APP_HOME/.local/share/uv/tools/frappe-bench/bin/python" - \
+    diagnostic_cmd 'Validate selected application versions' provision_at "$BENCH_DIR" 2m \
+        "$APP_HOME/.local/share/uv/tools/frappe-bench/bin/python" - \
         "$BENCH_DIR/env/bin/python" "${paths[@]}" <<'PY'
 import ast, pathlib, subprocess, sys, tomllib
 from packaging.specifiers import SpecifierSet
@@ -1485,14 +1660,29 @@ install_apps() {
     for app in "${ORDER[@]}"; do
         info "Preparing $(app_name "$app") in Bench."
         app_at "$BENCH_DIR" mv -T -- "${APP_SOURCE[$app]}" "$BENCH_DIR/apps/$app"
-        quiet_bench setup requirements "$app" || die "Bench dependency setup failed for $app."
+        install_bench_command "Prepare dependencies for $app" setup requirements "$app" ||
+            die "Bench dependency setup failed for $app."
         app_at "$BENCH_DIR" grep -Fxq "$app" sites/apps.txt || die "Bench did not register $app."
-        app_at "$BENCH_DIR" env/bin/python -c \
-            'import importlib.util,sys; assert importlib.util.find_spec(sys.argv[1])' "$app" >/dev/null 2>&1 ||
+        provision_at "$BENCH_DIR" 1m env/bin/python -c \
+            'import importlib.util,sys; sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)' "$app" </dev/null ||
             die "Python package $app is not importable in Bench."
+    done
+    app_at "$APP_HOME" rmdir "$IMPORTS"
+    diagnostic_cmd 'Check Python dependencies' provision_at "$BENCH_DIR" 2m \
+        uv pip check --python "$BENCH_DIR/env/bin/python" </dev/null ||
+        die 'Installed Python dependencies are inconsistent; review the selected app requirements.'
+    if (( ${#ORDER[@]} )); then
+        # The core-only bootstrap leaves a module-to-app map cached. Reopen
+        # subsequent site commands with the newly registered Bench app set.
+        info 'Refreshing the site cache before application installation hooks.'
+        install_bench_command 'Invalidate module cache after Bench registration' --site "$SITE" clear-cache ||
+            die 'Could not refresh the site cache after registering applications.'
+    fi
+    for app in "${ORDER[@]}"; do
         if [[ ${ON_SITE[$app]} == yes ]]; then
             info "Installing $(app_name "$app") on the site."
-            quiet_bench --site "$SITE" install-app "$app" || die "Site installation failed for $app."
+            install_bench_command "Install $app on site" --site "$SITE" install-app "$app" ||
+                die "Site installation failed for $app."
             installed+=("$app")
             site_check "${installed[@]}" || die "The site does not report $app installed."
             pass "$(app_name "$app") installed on the site."
@@ -1500,17 +1690,14 @@ install_apps() {
             pass "$(app_name "$app") registered in Bench only."
         fi
     done
-    app_at "$APP_HOME" rmdir "$IMPORTS"
-    app_at "$BENCH_DIR" uv pip check --python "$BENCH_DIR/env/bin/python" >/dev/null 2>&1 ||
-        die 'Installed Python dependencies are inconsistent; review the selected app requirements.'
-    quiet_bench use "$SITE"
+    install_bench_command 'Select default site' use "$SITE"
     info 'Compiling Frappe and application assets.'
-    quiet_bench build --force || die 'Bench asset build failed.'
+    install_bench_command 'Compile assets' build --force || die 'Bench asset build failed.'
     info 'Migrating the site and checking the build output.'
-    quiet_bench --site "$SITE" migrate || die 'Bench migration failed.'
-    quiet_bench --site "$SITE" clear-cache
-    quiet_bench --site "$SITE" clear-website-cache
-    quiet_bench --site "$SITE" enable-scheduler
+    install_bench_command 'Migrate site' --site "$SITE" migrate || die 'Bench migration failed.'
+    install_bench_command 'Clear site cache' --site "$SITE" clear-cache
+    install_bench_command 'Clear website cache' --site "$SITE" clear-website-cache
+    install_bench_command 'Enable scheduler' --site "$SITE" enable-scheduler
     EXPECTED_APPS=("${installed[@]}")
     site_check "${EXPECTED_APPS[@]}" || die 'Post-migration site or app validation failed.'
     expected=$(app_at "$BENCH_DIR" find sites/assets/frappe/dist -type f -name '*.css' -print -quit)
@@ -1522,7 +1709,8 @@ install_apps() {
 
 configure_site() {
     local canonical=$1
-    app_at "$BENCH_DIR/sites" ../env/bin/python - "$SITE" "$TIMEZONE" "$DEVELOPER" "$canonical" >/dev/null 2>&1 <<'PY'
+    diagnostic_cmd 'Apply site configuration' provision_at "$BENCH_DIR/sites" 2m ../env/bin/python - \
+        "$SITE" "$TIMEZONE" "$DEVELOPER" "$canonical" <<'PY'
 import sys
 import frappe
 from frappe.installer import update_site_config
@@ -1588,9 +1776,8 @@ for path in uploads:
 PY
     app_at "$BENCH_DIR" chmod 0600 sites/common_site_config.json "$SITE_DIR/site_config.json"
     readable_by www-data "$BENCH_DIR/sites$ASSET_PATH"
-    if runuser -u www-data -- test -r "$SITE_DIR/site_config.json" ||
-       runuser -u www-data -- test -r "$BENCH_DIR/sites/common_site_config.json"; then
-        die 'Nginx service account can read a protected site configuration.'
+    if ! protected_file "$SITE_DIR/site_config.json" || ! protected_file "$BENCH_DIR/sites/common_site_config.json"; then
+        die 'Site configuration is not protected from Nginx.'
     fi
 }
 write_realtime_launcher() {
@@ -1629,12 +1816,26 @@ write_app_supervisor_config() {
 start_application_services() {
     install -d -m 0755 -o root -g root /var/lib/osduo-frappe
     install -d -m 2750 -o "$APP_USER" -g www-data /var/lib/osduo-frappe/realtime
-    runuser -u www-data -- test -x /var/lib/osduo-frappe/realtime ||
+    runuser -u www-data -- stat /var/lib/osduo-frappe/realtime/. >/dev/null ||
         die 'Nginx service account cannot traverse the realtime socket directory.'
     write_realtime_launcher "$RUNTIME/socketio.py"
     readable_by "$APP_USER" "$RUNTIME/socketio.py"
     write_app_supervisor_config /etc/supervisor/conf.d/osduo-app.conf
     host_cmd supervisorctl update
+    app_at "$BENCH_DIR" /usr/bin/python3 - <<'PY'
+import json, pathlib
+p = pathlib.Path("sites/common_site_config.json")
+config = json.loads(p.read_text())
+# Available to administrators invoking Bench later, never used by provisioning.
+config["supervisor_restart_cmd"] = (
+    "sudo /usr/bin/supervisorctl restart 'osduo-web:*' 'osduo-socketio:*' "
+    "'osduo-schedule:*' 'osduo-worker-short:*' 'osduo-worker-long:*'"
+)
+tmp = p.with_suffix(".tmp")
+tmp.write_text(json.dumps(config, indent=2) + "\n")
+tmp.chmod(0o600)
+tmp.replace(p)
+PY
 }
 find_ssh() {
     local raw socket status
@@ -1899,7 +2100,7 @@ start_nginx() {
     install -d -m 0755 -o root -g root "$acme"
     if [[ $TLS == 2 ]]; then
         install -d -m 0755 -o root -g root "$acme/.well-known" "$acme/.well-known/acme-challenge"
-        runuser -u www-data -- test -x "$acme/.well-known/acme-challenge" ||
+        runuser -u www-data -- stat "$acme/.well-known/acme-challenge/." >/dev/null ||
             die 'Nginx service account cannot traverse the ACME challenge directory.'
     fi
     write_nginx_log_config /etc/nginx/conf.d/00-osduo-log-format.conf
@@ -1923,11 +2124,13 @@ rr, expected = sys.argv[1:]
 records = {ip.ip_address(p[4]) for row in sys.stdin if len(p := row.split()) == 5 and p[3] == rr}
 if rr == "A":
     addr = ip.IPv4Address(expected)
-    assert addr.is_global and not addr.is_multicast and records == {addr}
+    if not (addr.is_global and not addr.is_multicast and records == {addr}):
+        sys.exit(1)
 else:
     local = {ip.IPv6Address(a["local"]) for link in json.loads(subprocess.check_output(["ip", "-j", "-6", "addr", "show"]))
              for a in link["addr_info"] if a["family"] == "inet6" and a["scope"] == "global"}
-    assert all(a.is_global and not a.is_multicast for a in records) and records <= local
+    if not (all(a.is_global and not a.is_multicast for a in records) and records <= local):
+        sys.exit(1)
 ' "$rr" "$PUBLIC_IP" <<< "$ans" >/dev/null 2>&1 || return 1
         done
     done
@@ -1943,22 +2146,22 @@ api_ping() {
 }
 provision_https() {
     validate_dns || die 'Public DNS did not verify: both resolvers must return the expected public A, and any AAAA must be locally assigned. No DNS changes were made.'
-    host_cmd certbot certonly --webroot --webroot-path /var/lib/osduo-frappe/acme --cert-name "$SITE" \
-        --domain "$SITE" --email "$EMAIL" --non-interactive --agree-tos ||
+    host_cmd timeout --kill-after=10s 10m certbot certonly --webroot --webroot-path /var/lib/osduo-frappe/acme --cert-name "$SITE" \
+        --domain "$SITE" --email "$EMAIL" --non-interactive --agree-tos </dev/null ||
         die 'Certificate issuance failed. The installer has not enabled HTTPS; check public TCP 80, DNS and Certbot logs.'
     [[ -s /etc/letsencrypt/live/$SITE/fullchain.pem && -s /etc/letsencrypt/live/$SITE/privkey.pem ]] ||
         die 'Certbot did not produce the expected certificate files.'
     activate_nginx https
     retry 10 2 api_ping https || die 'Nginx did not serve a trusted HTTPS API response.'
     configure_site "https://$SITE" || die 'Could not set the canonical HTTPS site URL.'
-    quiet_bench --site "$SITE" clear-cache
+    install_bench_command 'Refresh cache after TLS configuration' --site "$SITE" clear-cache
     install -d -m 0755 -o root -g root /etc/letsencrypt/renewal-hooks/deploy
     root_config 0755 /etc/letsencrypt/renewal-hooks/deploy/osduo-nginx <<'SH'
 #!/bin/sh
 /usr/sbin/nginx -t && /usr/bin/systemctl reload nginx
 SH
     host_cmd systemctl enable --now certbot.timer
-    host_cmd certbot renew --cert-name "$SITE" --dry-run ||
+    host_cmd timeout --kill-after=10s 10m certbot renew --cert-name "$SITE" --dry-run --non-interactive </dev/null ||
         die 'HTTPS is serving but the renewal dry-run failed. Do not treat provisioning as complete.'
     say 'PASS  Certificate issuance, trusted local TLS and renewal dry-run.'
 }
@@ -2025,7 +2228,8 @@ validate_supervisor() {
     ' <<< "$status"
 }
 validate_scheduler() {
-    app_at "$BENCH_DIR/sites" ../env/bin/python - "$SITE" "$TIMEZONE" "$DEVELOPER" "$1://$SITE" >/dev/null 2>&1 <<'PY'
+    diagnostic_cmd 'Verify scheduler and site settings' provision_at "$BENCH_DIR/sites" 2m \
+        ../env/bin/python - "$SITE" "$TIMEZONE" "$DEVELOPER" "$1://$SITE" <<'PY'
 import sys
 import frappe
 from frappe.utils.scheduler import is_scheduler_disabled
@@ -2033,24 +2237,48 @@ site, zone, dev, canonical = sys.argv[1:]
 frappe.init(site)
 try:
     frappe.connect()
-    assert not is_scheduler_disabled() and not frappe.conf.pause_scheduler and not frappe.conf.maintenance_mode
-    assert frappe.get_system_settings("time_zone") == zone
-    assert frappe.conf.developer_mode == int(dev) and frappe.conf.host_name == canonical
+    if is_scheduler_disabled() or frappe.conf.pause_scheduler or frappe.conf.maintenance_mode:
+        raise RuntimeError("Scheduler disabled or site in maintenance")
+    if frappe.get_system_settings("time_zone") != zone:
+        raise RuntimeError("Unexpected site timezone")
+    if frappe.conf.developer_mode != int(dev) or frappe.conf.host_name != canonical:
+        raise RuntimeError("Unexpected site configuration")
 finally:
     frappe.destroy()
 PY
 }
 validate_private() {
-    local scheme=$1 probe code internal
+    local scheme=$1 probe code internal readable=no
     probe=osduo-permission-check-$(openssl rand -hex 12).txt
     # shellcheck disable=SC2016
     app_at "$SITE_DIR" bash -c 'printf "%s\n" "installer permission check" > "private/files/$1"' bash "$probe" || return 1
     code=$(local_get "$scheme" "/private/files/$probe" -o /dev/null -w '%{http_code}' 2>/dev/null) || code=000
     internal=$(local_get "$scheme" "/protected/private/files/$probe" -o /dev/null -w '%{http_code}' 2>/dev/null) || internal=000
+    if open_file_as www-data "$SITE_DIR/private/files/$probe"; then readable=yes; fi
     app_at "$SITE_DIR" rm -- "private/files/$probe" || return 1
-    [[ $code =~ ^(401|403|404)$ && $internal == 404 ]] &&
-        ! runuser -u www-data -- test -r "$SITE_DIR/site_config.json" &&
-        ! runuser -u www-data -- test -r "$BENCH_DIR/sites/common_site_config.json"
+    [[ $readable == yes && $code =~ ^(401|403|404)$ && $internal == 404 ]] &&
+        protected_file "$SITE_DIR/site_config.json" &&
+        protected_file "$BENCH_DIR/sites/common_site_config.json" &&
+        ! runuser -u www-data -- stat "$SITE_DIR/private/backups/." >/dev/null 2>&1
+}
+validate_public_file() {
+    local scheme=$1 probe body
+    probe=osduo-public-check-$(openssl rand -hex 12).txt
+    # shellcheck disable=SC2016
+    app_at "$SITE_DIR" bash -c 'printf "%s\n" "$1" > "public/files/$1"' bash "$probe" || return 1
+    body=$(local_get "$scheme" "/files/$probe" --fail 2>/dev/null) || body=''
+    app_at "$SITE_DIR" rm -- "public/files/$probe" || return 1
+    [[ $body == "$probe" ]]
+}
+validate_socket_permissions() {
+    local mode
+    [[ -S $SOCKET_FILE ]] || return 1
+    mode=$(stat -c '%U:%G:%a' "$SOCKET_FILE") || return 1
+    [[ $mode == "$APP_USER:www-data:770" ]] &&
+        runuser -u www-data -- /usr/bin/python3 -c 'import socket, sys
+with socket.socket(socket.AF_UNIX) as conn:
+    conn.settimeout(3)
+    conn.connect(sys.argv[1])' "$SOCKET_FILE"
 }
 validate_socket() {
     local scheme=$1 response code
@@ -2073,8 +2301,8 @@ validate_pdf() {
     if [[ $PDF == wkhtmltopdf ]]; then
         [[ $(wkhtmltopdf --version) == *'with patched qt'* ]]
     else
-        app_at "$BENCH_DIR/sites" ../env/bin/python -c \
-            'from frappe.utils.print_utils import setup_chromium; assert setup_chromium() == "/usr/bin/google-chrome-stable"' \
+        provision_at "$BENCH_DIR/sites" 2m ../env/bin/python -c \
+            'import sys; from frappe.utils.print_utils import setup_chromium; sys.exit(0 if setup_chromium() == "/usr/bin/google-chrome-stable" else 1)' \
             >/dev/null 2>&1 && app_at "$BENCH_DIR" google-chrome-stable --version >/dev/null 2>&1
     fi
 }
@@ -2137,7 +2365,9 @@ finish_validation() {
     check "$scheme API ping" retry 10 2 api_ping "$scheme"
     if [[ $TLS == 2 ]]; then check 'HTTP redirects to canonical HTTPS' validate_redirect; fi
     check 'Static asset served by Nginx' local_get "$scheme" "$ASSET_PATH" --fail -o /dev/null
+    check 'Public upload served by Nginx' validate_public_file "$scheme"
     check 'Anonymous private file denied and site config inaccessible to Nginx' validate_private "$scheme"
+    check 'Realtime socket ownership, mode and web-user access' retry 10 2 validate_socket_permissions
     check 'Socket.IO polling and WebSocket upgrade' retry 3 2 validate_socket "$scheme"
     check 'Cross-origin Socket.IO request rejected' validate_untrusted_origin "$scheme"
     check 'PDF runtime available' validate_pdf
