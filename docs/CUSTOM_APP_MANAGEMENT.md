@@ -11,7 +11,7 @@ Bench-only selection registers the app and prepares its Python/JS dependencies a
 ## Private GitHub repositories
 
 - Prefer a short-lived fine-grained PAT with **Contents: Read-only** on the selected repositories (Metadata read access is implicit). A classic PAT for private repositories generally requires the `repo` scope. Organization approval or SAML SSO authorization may also be required.
-- Supply the GitHub login and PAT at their prompts. Do not put a token in the URL or supply it on the command line.
+- The repository URL is visible while you type it, but is omitted from the installer summary and logs. The PAT prompt remains hidden. Do not put a token in the URL or supply it on the command line. Avoid recording or sharing terminal transcripts that show private repository names.
 - On installation, the helper only answers HTTPS `github.com` for the selected repository path and ignores store/erase requests. Git's normal TLS verification is kept and redirects are disabled for these operations. The temporary credential is provided to Git running as the application user and removed immediately after cloning, before Bench prepares app packages. The remote stays clean. No PAT is retained for subsequent updates.
 
 ## Add or update after installation

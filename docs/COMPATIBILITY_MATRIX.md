@@ -1,6 +1,6 @@
 # Compatibility matrix
 
-These are the installer's target selections, **not VM-validated deployments**. Candidate checks run on the target using signed APT metadata and a dependency simulation before installation. Repository and application versions can change after this snapshot.
+These are the installer's target selections, not a blanket VM acceptance claim. [T01 Attempt 5](TEST_RESULTS.md#attempt-5--closed--passed) passed on Ubuntu 24.04 Minimal amd64 with Frappe v15, ERPNext, HRMS and India Compliance in an HTTP-only development/testing deployment. See the [VM acceptance matrix](TEST_RESULTS.md#ubuntu-vm-acceptance-matrix) for the other configurations. Candidate package checks use signed APT metadata and a dependency simulation before installation. Repository and application versions can change after this snapshot.
 
 | Ubuntu Server (amd64, Minimal/Full) | Frappe | Python | Node.js | MariaDB | Redis | PDF |
 |---|---|---|---|---|---|---|
@@ -42,4 +42,4 @@ Business Connect is v16 + CRM + the supplied private or public app; ERPNext/HRMS
 ## Deployment decisions
 
 The Bash and role baselines informed the ordering (Redis before site hooks, then apps, assets and migration), early version checks, protected site config, root-owned Supervisor/Nginx files, Nginx log format, Socket.IO Unix socket, trusted-origin policy and local health probes. OSDuo uses an isolated uv runtime on both releases, an explicit one-site virtual host, a socket-authenticated root with a schema-scoped temporary provisioning account, and a real ACME webroot instead of internal CA or inventory-specific network settings. No part of the earlier deployment tooling is loaded at runtime.
-T01 Attempt 4 reported Frappe v15's non-fatal MariaDB warning: Ubuntu 24.04's MariaDB 10.11 is newer than the historically tested 10.8 threshold. The warning is not suppressed. The site bootstrapped and ran on 10.11 in that VM; this is not an upstream compatibility certification.
+T01 Attempt 4 reported Frappe v15's non-fatal MariaDB warning: Ubuntu 24.04's MariaDB 10.11 is newer than the historically tested 10.8 threshold. The warning was also expected in the successful RC.5 Attempt 5 on MariaDB 10.11.14. It is not suppressed, and the VM pass is not an upstream compatibility certification.

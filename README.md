@@ -2,7 +2,7 @@
 
 An interactive, standalone Bash installer for Frappe Framework v15 and v16 on **fresh, dedicated Ubuntu Server 24.04 or 26.04 LTS amd64 VMs**. It sets up one site with MariaDB, Bench-managed Redis, Supervisor and Nginx. ERPNext and other apps are optional.
 
-**Current development candidate:** v1.0.0-rc.5. T01 Attempt 4 (RC.4) failed automated PDF validation; later manual verification did not change that result. RC.5 validates both the effective public URL and native PDF rendering, and uses standard Bench restart groups. See [test results](docs/TEST_RESULTS.md) for evidence and remaining acceptance gates. Do not use the installer to upgrade, repair, or add a site to an existing server.
+**Current review candidate:** v1.0.0-rc.6. It fixes the resource preflight rejection seen in T04 Attempt 1 and makes GitHub repository URL entry visible without exposing PATs or passwords. **T01 remains closed and passed on RC.5**; RC.6 has not repeated T01 VM acceptance. Next: T04 Attempt 2 on Ubuntu 26.04.1 with Frappe v16 and Business Connect. See [test results](docs/TEST_RESULTS.md) for the acceptance record. Do not use the installer to upgrade, repair, or add a site to an existing server.
 
 | Profile | What goes on the site |
 |---|---|

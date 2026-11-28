@@ -16,7 +16,46 @@ The blocker was a false assumption that `@@external_user` must be `root`. A conf
 
 **Attempt 4 (v1.0.0-rc.4): Failed Stage 14.** Stages 1–13 passed with ERPNext, HRMS and India Compliance. The final check could not resolve the already-installed patched-Qt executable under the restricted root PATH. Frappe's `get_url()` also appended the loopback Gunicorn port although the stored host name was correct. The VM operator subsequently verified Administrator login, workspaces, document creation, public/private attachments, authenticated realtime, background jobs, native document PDF after correcting the Supervisor flag, backup and same-site restoration, Supervisor recovery and reboot persistence. These are manual results after a failed automated installation, not a pass for RC.4.
 
-**Attempt 5 (v1.0.0-rc.5): Pending.** Restore the clean snapshot and repeat the T01 selections with the review copy. Require all 14 stages to pass without new sudo prompts or manual fixes. Check the reported PDF executable, effective `get_url()`, a standard ERPNext document PDF, and both Bench restart modes. Repeat browser login, authenticated realtime, attachments and a background job; verify protected backup export and rehearse same-site restore on a separate snapshot. Reboot and recheck services, PDF, backend binds, swap and login PATH. Native TLS, an existing reverse proxy, optional host security and v16 require separate acceptance.
+### Attempt 5 — CLOSED — PASSED
+
+| Field | Accepted configuration |
+|---|---|
+| Date | 28 November 2026 |
+| Release and installer commit | `v1.0.0-rc.5`, `12e8844` |
+| VM | Fresh Ubuntu 24.04 LTS Minimal amd64; 2 vCPU, 4 GB RAM, 60 GB storage, approximately 4 GB swap |
+| Deployment | Development/testing; developer mode disabled; HTTP only; UFW and Fail2ban not selected |
+| Applications | Frappe 15.128.0, ERPNext 15.127.0, HRMS 15.64.10, India Compliance 15.33.2 |
+| Runtime | Python 3.12.16, Node.js 22.23.5, MariaDB 10.11.14, Redis 7.0.15, Yarn 1.22.22, uv 0.13.10, Bench 5.31.1, wkhtmltopdf 0.12.6.1 with patched Qt |
+
+**Automated installation:** All 14 stages passed with zero failed validation checks, no unexpected provisioning sudo prompts and no manual installer corrections. The two expected warnings were the MariaDB historical compatibility threshold and UFW not being configured.
+
+**Functional acceptance:**
+
+- Administrator login, application workspaces, public and private attachments, and authenticated realtime notifications passed.
+- Native PDF rendering and browser document PDF generation passed. The effective canonical URL did not include Gunicorn’s internal port.
+- Standard `bench restart` and `bench restart --web` passed. PID evidence confirmed that `--web` restarted only Gunicorn and Socket.IO. Jobs submitted to the short and long background queues completed; scheduler-triggered execution was not independently tested.
+- Standard Bench backup with files produced all four artifacts: the compressed database dump, public and private file archives, and site configuration backup. Database archive integrity was verified, and public and private attachments appeared in their respective archives. The installer set the backup directory to `0700` with application-user ownership; Nginx could not read the site configuration backup.
+- Same-site database and file restoration passed. The temporary restoration administrator was removed and verified absent. Migration, cache clearing, service restart and post-restoration browser verification passed.
+- Services recovered automatically after reboot. Fresh-login Bench availability, installed application consistency, worker availability, canonical URL, HTTP API, browser login and PDF generation passed again. Backend services remained bound to loopback, and swap, swappiness and backup directory permissions persisted.
+
+**Scope:** This closes T01 for the configuration above, not all RC.5 deployments. Production capacity, live private repository authentication, public HTTPS, live reverse-proxy and firewall acceptance, and fresh-server disaster recovery remain unverified. The [upstream Bench restore credential limitation](DATABASE_RESTORATION.md#4-restore-sql-and-optional-file-archives) still applies. `bench update` was not independently tested.
+
+**Separate pending case — T02:** Ubuntu 24.04 Minimal amd64, Frappe v16 with OSDuo Business Connect and Frappe CRM; originally planned against unchanged `v1.0.0-rc.5` source (`12e8844`). No result is recorded here.
+
+## T04 — Ubuntu 26.04.1 LTS, Frappe v16, Business Connect
+
+**Attempt 1 (`v1.0.0-rc.5`): Failed at Stage 01, host preflight.** No installation or system configuration changes occurred. The VM had 4 cores, 4096 MiB allocated RAM, 3479528 KiB OS-visible RAM, 4003836 KiB active swap and 50478 MiB free on `/`. `kdump-tools` was enabled and active, with 536870912 bytes (512 MiB) reserved for the crash kernel. RC.5 compared `MemTotal` to a 3600000 KiB floor, which the nominal 4 GiB VM did not meet. The combined message did not identify RAM as the failed condition.
+
+**Attempt 2 (`v1.0.0-rc.6`): Pending.** Start from a clean VM with the same allocations and leave kdump enabled. Verify all five Stage 01 resource results, the 512 MiB reservation report, visible repository URL entry, hidden PAT and no repository URL in summaries or installer logs. Then verify the full Business Connect and CRM deployment, including HTTPS or firewall behavior only if selected. A passing resource fixture is not a VM acceptance result.
+
+| Defect | RC.6 correction and development evidence |
+|---|---|
+| RC-050 | Use visible terminal input for the repository URL. PTY coverage exercises actual repository and credential prompts: URL visible, PAT/password hidden, sensitive values absent from the installer log. Plan fixtures reject malformed, embedded-credential and duplicate URLs. |
+| RC-051 | Report CPU, OS-visible RAM and the filesystems containing `/`, `/home` and `/var` independently, including detected and minimum values. Regression fixtures verify individual and simultaneous failures before proceeding. |
+| RC-052 | Require 3072 MiB OS-visible RAM; recommend 4 GiB allocated. The resource fixtures for T01 and the reported T04 values pass; 3072 MiB passes and one KiB below fails. The fixture models `/home` and `/var` on the root filesystem. Swap advice accounts for active swap and the selected target without adding swap to physical RAM. Worker defaults are unchanged. |
+| RC-053 | Read the crash kernel reservation without changing it. Fixtures verify 512 MiB and graceful handling of missing, zero, unreadable and invalid values. |
+
+**RC.6 development checks:** Full regression, Bash syntax, ShellCheck, embedded Python, extracted upstream-source checks and generated HTTP/HTTPS Nginx configuration checks passed. Read-only, network-disabled Ubuntu 24.04 and 26.04 containers passed real resource-reader and Business Connect plan smoke tests and correctly rejected the non-systemd install preflight. No package install, live repository authentication, full application integration or VM acceptance was run for RC.6. T01 remains passed on RC.5 only.
 
 ## Development checks
 
@@ -56,7 +95,7 @@ No test changed the development OS, firewall, database, installed services or ru
 
 ## RC.4 reference audit
 
-Compared the generic installer with the v15 Bash sequence and the v16 dependency, Bench, site and production roles, related playbooks and deployment notes. The referenced deployments do not establish acceptance for the combined installer or every application combination.
+Compared the generic installer with the v15 Bash sequence and the v16 dependency, Bench, site and production roles, related playbooks and deployment notes. The follow-ups below reflect the RC.4 audit; see the Attempt 5 record for later VM evidence. The referenced deployments do not establish acceptance for the combined installer or every application combination.
 
 | Area | Retained or intentional deviation | Verification / follow-up |
 |---|---|---|
@@ -118,12 +157,13 @@ Use a clean snapshot for each test. Capture image/version, OS updates, installed
 
 | Ubuntu Server (amd64) | Frappe | Profile/smoke focus | Status |
 |---|---|---|---|
-| 24.04 Minimal | v15 | T01 ERPNext + HRMS + India Compliance, 2 vCPU/4 GB and patched Qt | Attempts 1–4 failed; Attempt 5 pending |
+| 24.04 Minimal | v15 | T01 ERPNext + HRMS + India Compliance, 2 vCPU/4 GB and patched Qt | **CLOSED — PASSED** on Attempt 5; Attempts 1–4 failed |
+| 24.04 Minimal | v16 | T02 OSDuo Business Connect + Frappe CRM | Pending |
 | 24.04 Minimal | v16 | Standalone, upstream MariaDB, Chromium | Pending |
 | 24.04 Full | v15 | ERPNext + HRMS | Pending |
 | 24.04 Full | v16 | ERPNext + HRMS | Pending |
 | 26.04 Minimal | v15 | MariaDB 11.8/Redis 8, patched Qt and 2 vCPU/4 GB | Pending |
-| 26.04 Minimal | v16 | Business Connect and CRM | Pending |
+| 26.04.1 LTS | v16 | T04 Business Connect and CRM | RC.5 Attempt 1 failed Stage 01; RC.6 Attempt 2 next |
 | 26.04 Full | v15 | Standard + multiple custom apps | Pending |
 | 26.04 Full | v16 | Production with public HTTPS | Pending |
 
@@ -133,14 +173,14 @@ Use a clean snapshot for each test. Capture image/version, OS updates, installed
 |---|---|---|
 | Standalone Frappe | Exact site app list contains only `frappe`; login and create a document | Pending |
 | ERPNext + HRMS | Dependency order; successful migration; create and review a record in each app | Pending |
-| Standard add-ons | Test India Compliance, CRM, Helpdesk + Telephony, and Insights on both versions; verify browser routes/assets | Pending |
+| Standard add-ons | Test India Compliance, CRM, Helpdesk + Telephony, and Insights on both versions; verify browser routes/assets | India Compliance passed as part of the T01 v15 stack; broader coverage pending |
 | v16 Business Connect | CRM and supplied Business Connect app start and migrate; ERPNext/HRMS absent | Pending |
 | Multiple custom apps | Public branch and tag checkouts, dependency order, one Bench-only selection, and a controlled unresolved-dependency rejection | Pending |
 | Private GitHub PAT | Fine-grained and classic credential flow under app user; clean remotes; audit argv/logs/scratch paths and interrupt during clone | Pending |
-| Database restoration | SQL integrity, non-root Bench restore, optional archives, preserved destination DB credentials, encryption and integrations isolation | Pending |
-| PDF generation | Frappe v15 patched Qt and v16 Chromium render actual print formats with headers, fonts and an asset | Pending |
-| File and realtime security | Anonymous/authorized private paths, no direct protected access, static asset load, rejected spoofed origin, authenticated browser WebSocket | Pending |
-| Reboot persistence | All enabled units and Supervisor children return; check ping, Redis, workers, scheduler, firewall and swap | Pending |
+| Database restoration | SQL integrity, non-root Bench restore, optional archives, preserved destination DB credentials, encryption and integrations isolation | Same-site database and file restore passed in T01; fresh-server and v16 recovery pending |
+| PDF generation | Frappe v15 patched Qt and v16 Chromium render actual print formats with headers, fonts and an asset | Native and browser PDF passed for T01 v15 over HTTP; v16 and public HTTPS VM checks pending |
+| File and realtime security | Anonymous/authorized private paths, no direct protected access, static asset load, rejected spoofed origin, authenticated browser WebSocket | T01 public/private attachments and authenticated realtime passed; broader scenario coverage pending |
+| Reboot persistence | All enabled units and Supervisor children return; check ping, Redis, workers, scheduler, firewall and swap | T01 HTTP deployment recovered; firewall and scheduler-triggered execution not established |
 | Public HTTPS | Real DNS and inbound validation, trusted browser certificate, HTTP redirect, renewal dry-run, canonical URL, and failed-issuance behavior | Pending |
 | Network and failure safety | Nonstandard/socket-activated SSH port, preexisting UFW rules, Fail2ban, no guest-agent channel, insufficient storage, existing DB/port rejection and cleanup on fault | Pending |
 
@@ -183,7 +223,7 @@ The v15 Bash reference uses `bench setup supervisor` and adjusts the result. Ben
 
 Additional integration findings: Frappe's typed `set-config` parses Python literals, so the production flag must be `True`; `true` failed with `ValueError`. Container root without `CAP_SYS_PTRACE` could not read the app UID's `/proc/<pid>/environ`; the validator now reads it as the exact process owner. Chrome's package wrapper writes MIME setup files even for `--version`; the pre-account probe supplies an isolated temporary home.
 
-### RC.5 test evidence
+### RC.5 development and container evidence
 
 **RC-049 — Chrome HTTP print navigation:** Chrome 158 returned `ERR_BLOCKED_BY_CLIENT` before the expected DevTools event, surfacing upstream as `CancelledError`. HTTPS rendered without an exception. Explicit HTTP-only v16 installs now use a root-owned, exact-host `HttpAllowlist`; no global downgrade, TLS bypass, browser flag override, source patch or old browser pin is used.
 
@@ -192,4 +232,4 @@ Additional integration findings: Frappe's typed `set-config` parses Python liter
 - **Ubuntu 26.04 / v15 standalone:** After reusing the isolated runtime setup and retesting the corrected Stage 12/validation functions, real native PDF over HTTP and locally trusted HTTPS passed. An additional test switched to a fixture TLS edge proxy forwarding to the backend's HTTP listener and verified the HTTPS canonical PDF and realtime. Both stock Bench restart variants and protected backup passed. The trusted fixture certificate and hostname mapping existed only in the disposable test environment.
 - **Ubuntu 24.04 and 26.04 / v16 standalone:** Real Frappe `8b19f8c8e334` bootstrap, assets and migration passed with MariaDB 11.8 and Redis 7/8 respectively. Corrected Stage 12 and subsequent functions passed canonical HTTP, native Chrome PDF, live Gunicorn PATH, file access, realtime, anonymous backup denial and loopback checks. Both Bench restart variants and stock backup passed. The 26.04 container also passed locally trusted HTTPS and fixture TLS edge-to-HTTP PDF and realtime without the Chrome HTTP exception.
 
-The above runs exercise the real installer functions but do not constitute one uninterrupted fresh run of the final source or a systemd-backed VM test. The initial container APT provisioning attempts were repeated with a no-systemd shim. New browser sessions, live public ACME, actual proxy infrastructure, firewall behavior, reboot, v16 business apps, live private PATs, controlled same-site restore on RC.5, fresh-server recovery and application upgrades were not exercised. RC.4's manual v15 same-site restore remains historical evidence only.
+The container runs exercised real installer functions but did not constitute uninterrupted fresh runs of the final source or systemd-backed installations. The initial container APT provisioning attempts were repeated with a no-systemd shim. Browser, same-site restore and reboot results for RC.5 are recorded separately in the T01 VM record above; RC.4 manual recovery remains historical evidence only.

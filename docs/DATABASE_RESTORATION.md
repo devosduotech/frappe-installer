@@ -135,4 +135,4 @@ bench doctor
 
 Confirm the restored site returns API `pong`, protected URLs are denied anonymously, scheduler/workers are healthy and an approved test notification behaves as expected. Do not enable real integration traffic on a rehearsal VM.
 
-T01 Attempt 4 verified **same-site** v15 restoration after installation. Fresh-server disaster recovery, a changed database identity, and v16 restoration are not established by that test.
+T01 Attempt 5 on RC.5 verified **same-site** v15 database and file restoration, temporary restore account removal, migration, cache clearing, service restart and post-restoration browser access. RC.4 Attempt 4's manual restore remains separate from its failed automated installation. Neither run establishes fresh-server disaster recovery, restoration with a changed database identity, or v16 restoration. The upstream SQL-client credential exposure described above still applies.

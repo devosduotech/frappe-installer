@@ -1,6 +1,14 @@
 # Changelog
 
-## v1.0.0-rc.5 — T01 Attempt 5 pending
+## v1.0.0-rc.6 — T04 Attempt 2 pending
+
+- RC-050: Show GitHub repository URLs during interactive entry, but omit them from summaries and installer logs. Keep PATs and passwords hidden; continue rejecting malformed, credential-bearing and duplicate repository URLs.
+- RC-051–RC-053: Report independent CPU, OS-visible RAM, root, `/home` and `/var` resource checks. Require 3072 MiB of OS-visible RAM and recommend at least 4 GiB allocated, with swap guidance and read-only crash kernel diagnostics. No changes to worker defaults, kdump or kernel settings.
+- The T04 Attempt 1 resource fixture passes the corrected checks. T04 VM acceptance is still pending; T01 acceptance remains specific to RC.5.
+
+## v1.0.0-rc.5 — T01 CLOSED — PASSED
+
+On 28 November 2026, T01 Attempt 5 passed all 14 automated stages with zero failed checks on a fresh Ubuntu 24.04 Minimal amd64 VM (installer commit `12e8844`). See the [acceptance record](docs/TEST_RESULTS.md#attempt-5--closed--passed) for the scope and follow-up tests.
 
 - Resolve and execute the PDF runtime as the application user without widening root's PATH. Report its version and verify readable native PDF output whose content depends on a resource fetched through the real site URL.
 - For v16 HTTP-only installations, allow exactly the selected hostname in Chrome's managed HTTP policy so native print navigation works. Other sites and HTTPS certificate verification are unaffected.

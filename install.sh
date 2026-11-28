@@ -7,7 +7,13 @@ export LC_ALL=C
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset CDPATH ENV BASH_ENV
 
-RELEASE=1.0.0-rc.5
+RELEASE=1.0.0-rc.6
+MIN_CPU=2
+MIN_RAM_KIB=$((3072*1024))
+RECOMMENDED_RAM_KIB=$((4*1024*1024))
+MIN_ROOT_KIB=$((12*1024*1024))
+MIN_DATA_KIB=$((8*1024*1024))
+CRASH_SIZE_FILE=/sys/kernel/kexec_crash_size
 UV_VERSION=0.13.10
 UV_SHA=bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
 BENCH_VERSION=5.31.1
@@ -252,13 +258,9 @@ choose() {
     printf -v "$dest" '%s' "$reply"
 }
 ask_valid() {
-    local dest=$1 label=$2 fallback=$3 validator=$4 guidance=$5 mode=${6-} reply
+    local dest=$1 label=$2 fallback=$3 validator=$4 guidance=$5 reply
     while :; do
-        if [[ $mode == hidden && -t 0 ]]; then
-            read_hidden reply "$label"
-        else
-            ask reply "$label" "$fallback"
-        fi
+        ask reply "$label" "$fallback"
         if "$validator" "$reply"; then break; fi
         printf 'Invalid input. %s\n' "$guidance" >&2
     done
@@ -307,12 +309,70 @@ set_versions() {
     esac
 }
 resources() {
-    CPU=$(getconf _NPROCESSORS_ONLN)
-    RAM_KIB=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo)
-    SWAP_KIB=$(active_swap_kib)
-    DISK_KIB=$(df -Pk / | awk 'END {print $4}')
+    CPU=$(getconf _NPROCESSORS_ONLN 2>/dev/null) || CPU=''
+    RAM_KIB=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null) || RAM_KIB=''
+    SWAP_KIB=$(active_swap_kib) || SWAP_KIB=0
+    valid_resource_count "$SWAP_KIB" || SWAP_KIB=0
+    DISK_KIB=$(free_space_kib /) || DISK_KIB=''
+    HOME_DISK_KIB=$(free_space_kib /home) || HOME_DISK_KIB=''
+    VAR_DISK_KIB=$(free_space_kib /var) || VAR_DISK_KIB=''
+    CRASH_BYTES=$(crash_kernel_bytes)
     WEB_DEFAULT=2
-    (( CPU < 4 || RAM_KIB < 7500000 )) || WEB_DEFAULT=4
+    if valid_resource_count "$CPU" && valid_resource_count "$RAM_KIB" &&
+       (( CPU >= 4 && RAM_KIB >= 7500000 )); then WEB_DEFAULT=4; fi
+}
+free_space_kib() { df -Pk -- "$1" 2>/dev/null | awk 'NR > 1 {free=$4} END {print free}'; }
+valid_resource_count() { [[ $1 =~ ^(0|[1-9][0-9]{0,17})$ ]]; }
+format_kib() {
+    if ! valid_resource_count "$1"; then printf 'unavailable'
+    elif (( $1 % 1024 == 0 )); then printf '%s MiB' "$(($1/1024))"
+    else printf '%s MiB (%s KiB)' "$(($1/1024))" "$1"; fi
+}
+crash_kernel_bytes() {
+    local bytes=''
+    { IFS= read -r bytes < "$CRASH_SIZE_FILE" || :; } 2>/dev/null
+    if valid_resource_count "$bytes"; then printf '%s\n' "$bytes"; else printf '0\n'; fi
+}
+report_crash_reservation() {
+    (( CRASH_BYTES > 0 )) || return 0
+    local size="$((CRASH_BYTES/1048576)) MiB"
+    if (( CRASH_BYTES % 1048576 != 0 )); then size+=" ($CRASH_BYTES bytes)"; fi
+    info "Crash kernel reservation: $size (not usable RAM; unchanged)."
+}
+resource_advice() {
+    local target=$((SWAP_GIB*1024*1024)) current=$SWAP_KIB
+    valid_resource_count "$RAM_KIB" && (( RAM_KIB < RECOMMENDED_RAM_KIB )) || return 0
+    say 'WARN  OS-visible RAM is limited. Allocate at least 4 GiB to the VM and start with low worker counts.'
+    if (( target > 0 )) && ! swap_acceptable "$current" "$target"; then
+        info "Selected swap target: $SWAP_GIB GiB. Supplemental swap is only offered if safe; swap does not count toward the RAM minimum."
+    elif swap_acceptable "$current" "$RECOMMENDED_RAM_KIB"; then
+        info 'Existing swap is near or above 4 GiB. It may ease memory pressure but does not count toward the RAM minimum.'
+    else
+        info 'Consider a 4 GiB swap target to ease memory pressure. Swap does not count toward the RAM minimum.'
+    fi
+}
+resource_check() {
+    local name=$1 actual=$2 minimum=$3 requirement=$4 display
+    if [[ $name == 'CPU cores' ]]; then
+        display=unavailable
+        if valid_resource_count "$actual"; then display=$actual; fi
+    else display=$(format_kib "$actual"); fi
+    if valid_resource_count "$actual" && (( actual >= minimum )); then
+        pass "$name: detected $display; minimum $requirement."
+    else
+        say "FAIL  $name: detected $display; minimum $requirement."
+        return 1
+    fi
+}
+validate_host_resources() {
+    local failed=0
+    resource_check 'CPU cores' "$CPU" "$MIN_CPU" "$MIN_CPU" || failed=1
+    resource_check 'OS-visible RAM' "$RAM_KIB" "$MIN_RAM_KIB" '3072 MiB (3 GiB)' || failed=1
+    resource_check 'Free space on /' "$DISK_KIB" "$MIN_ROOT_KIB" '12 GiB' || failed=1
+    resource_check 'Free space on filesystem containing /home' "$HOME_DISK_KIB" "$MIN_DATA_KIB" '8 GiB' || failed=1
+    resource_check 'Free space on filesystem containing /var' "$VAR_DISK_KIB" "$MIN_DATA_KIB" '8 GiB' || failed=1
+    report_crash_reservation
+    (( failed == 0 ))
 }
 active_swap_kib() { awk '/^SwapTotal:/ {print $2; exit}' /proc/meminfo; }
 swap_acceptable() { (( $1 * 100 >= $2 * 95 )); }
@@ -386,9 +446,9 @@ valid_public_ip_format() {
 }
 custom_app() {
     local url ref name access install=y id="custom-${#CUSTOM[@]}"
-    info 'Repository URLs are not echoed on an interactive terminal.'
+    info 'Repository URLs are visible while typing, but omitted from the summary and installer log. Never include credentials.'
     ask_valid url 'GitHub HTTPS repository URL (no credentials)' '' new_repo \
-        'Use https://github.com/OWNER/REPOSITORY. Duplicate repositories are not allowed.' hidden
+        'Use https://github.com/OWNER/REPOSITORY. Duplicate repositories are not allowed.'
     url=${url%/}; url=${url%.git}
     ask_valid ref 'Git branch or release tag (short name)' '' valid_ref 'Use a valid short branch or tag.'
     info 'Automatic detection requires a single identifiable hooks.py package.'
@@ -469,14 +529,15 @@ collect() {
     fi
     section 08 'Server resource configuration'
     label 'Detected CPU cores' "$CPU"
-    label 'Detected RAM' "$((RAM_KIB/1024)) MiB"
-    label 'Disk free on /' "$((DISK_KIB/1024)) MiB"
-    label 'Active swap' "$((SWAP_KIB/1024)) MiB"
+    label 'OS-visible RAM' "$(format_kib "$RAM_KIB")"
+    label 'Disk free on /' "$(format_kib "$DISK_KIB")"
+    label 'Active swap' "$(format_kib "$SWAP_KIB")"
     info 'Existing swap within 5% of the target is accepted without adding a file.'
     choose SWAP_GIB 'Swap target GiB (0 leaves allocation unchanged)' 4 '^([0-9]|1[0-6])$'
+    resource_advice
     choose WEB_WORKERS 'Gunicorn workers' "$WEB_DEFAULT" '^[1-8]$'
     info 'Background workers run scheduled jobs, emails, reports and imports.'
-    say '      Start with 1 per group (~4 GB RAM), 2 (~8 GB), or 3 (~16 GB+).'
+    say '      Start with 1 per group (~4 GiB RAM), 2 (~8 GiB), or 3 (~16 GiB+).'
     say '      Two groups run twice the selected number of asynchronous workers.'
     choose BACK_WORKERS 'Background workers per group' 1 '^[1-4]$'
 }
@@ -527,8 +588,11 @@ summary() {
     fi
     summary_group 'Resource allocation'
     label 'Detected CPU cores' "$CPU"
-    label 'Detected RAM' "$((RAM_KIB/1024)) MiB"
-    label 'Disk free at configuration' "$((DISK_KIB/1024)) MiB"
+    label 'OS-visible RAM' "$(format_kib "$RAM_KIB")"
+    label 'Disk free on /' "$(format_kib "$DISK_KIB")"
+    label 'Disk free for /home' "$(format_kib "$HOME_DISK_KIB")"
+    label 'Disk free for /var' "$(format_kib "$VAR_DISK_KIB")"
+    report_crash_reservation
     label 'Requested swap' "$((SWAP_GIB*1024)) MiB"
     label 'Existing active swap' "$((SWAP_KIB/1024)) MiB"
     if [[ $view == final ]]; then
@@ -567,6 +631,8 @@ occupied_ports() {
 preflight() {
     local path pkg existing unit
     [[ -d /run/systemd/system && $(cat /proc/1/comm) == systemd ]] || die 'A booted systemd server is required.'
+    resources
+    validate_host_resources || die 'One or more host resource requirements failed.'
     [[ $(readlink -f /home) == /home && $(stat -c '%u:%a' /home) =~ ^0:(755|751|711|750|700)$ ]] ||
         die 'Expected a root-owned, non-writable /home directory, not a symlink.'
     APP_HOME=/home/$APP_USER BENCH_DIR=/home/$APP_USER/$BENCH_NAME
@@ -595,12 +661,6 @@ preflight() {
     done
     existing=$(occupied_ports)
     [[ -z $existing ]] || die "A required TCP listener is already occupied (/proc hexadecimal ports: $existing)."
-    (( CPU >= 2 && RAM_KIB >= 3600000 && DISK_KIB >= 12*1024*1024 )) ||
-        die 'Provide 2 vCPUs, 4 GB RAM and at least 12 GiB free on /.'
-    for path in /home /var; do
-        (( $(df -Pk "$path" | awk 'END {print $4}') >= 8*1024*1024 )) ||
-            die "Provide at least 8 GiB free on the filesystem containing $path."
-    done
 }
 
 start_log() {

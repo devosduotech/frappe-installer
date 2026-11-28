@@ -236,6 +236,9 @@ example_app
 1
 y
 y
+http://github.com/example-org/example-app
+https://fixture-user:fixture-password@github.com/example-org/example-app
+https://github.com/example-org/example-app?ref=main
 https://github.com/EXAMPLE-ORG/example-app.git
 https://github.com/example-org/replacement.git
 main
@@ -256,10 +259,13 @@ n
 1
 IN
 has "$WORK/prompts" 'Duplicate repositories are not allowed'
+expect test "$(grep -c 'Duplicate repositories are not allowed' "$WORK/prompts")" = 4
+reject has "$WORK/prompts" 'fixture-password'
+reject has "$WORK/plan" 'fixture-password'
 row "$WORK/plan" 'Custom app: replacement_app' main
 reject bash "$INSTALLER" --plan --target 22.04 >/dev/null
 reject bash "$INSTALLER" --target 24.04 >/dev/null
-expect test "$(bash "$INSTALLER" --version)" = 1.0.0-rc.5
+expect test "$(bash "$INSTALLER" --version)" = 1.0.0-rc.6
 expect test "$(find "$WORK/alone" -mindepth 1 | wc -l)" -eq 1
 pass 'Standalone, ERPNext/HRMS, Business Connect and multiple custom plan paths; no installer side effects'
 
@@ -294,7 +300,7 @@ for group in Platform 'Site configuration' Applications 'Runtime components' 'Re
     grep -Fxq -- "$group" "$WORK/plan"
 done
 has "$WORK/plan" ' OSDuo Frappe Installer'
-has "$WORK/plan" 'Version 1.0.0-rc.5 | '
+has "$WORK/plan" 'Version 1.0.0-rc.6 | '
 has "$WORK/plan" '  4. OSDuo Business Connect (v16 only)'
 has "$WORK/plan" '  5. Custom application selection'
 has "$WORK/prompts" 'Invalid selection. Business Connect requires Frappe v16.'
@@ -367,6 +373,95 @@ pass 'Numbered sections, spaced and vertical choices, human app names, retries a
 )
 pass 'Actual execution stage order, HTTP/HTTPS branches and early failure reporting'
 
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    CPU_COUNT=2 MEMORY_KIB=$((3915*1024)) ACTIVE_SWAP=$((3914*1024))
+    ROOT_FREE=$((50780*1024)) HOME_FREE=$ROOT_FREE VAR_FREE=$ROOT_FREE
+    CRASH_SIZE_FILE=$WORK/crash-size
+    getconf() { printf '%s\n' "$CPU_COUNT"; }
+    awk() {
+        case "${*: -1}" in
+            /proc/meminfo)
+                case $1 in
+                    *MemTotal*) printf '%s\n' "$MEMORY_KIB" ;;
+                    *SwapTotal*) printf '%s\n' "$ACTIVE_SWAP" ;;
+                esac ;;
+            *) command awk "$@" ;;
+        esac
+    }
+    df() {
+        local free
+        case ${*: -1} in
+            /) free=$ROOT_FREE ;;
+            /home) free=$HOME_FREE ;;
+            /var) free=$VAR_FREE ;;
+            *) return 1 ;;
+        esac
+        [[ -n $free ]] || return 1
+        printf 'Filesystem 1024-blocks Used Available Capacity Mounted-on\nfixture 100 1 %s 1%% /\n' "$free"
+    }
+    check_resources() { resources; validate_host_resources; }
+    verdicts() {
+        printf '%s\n' "$1" | grep -E '^(PASS|FAIL)  ' | cut -d ' ' -f1 | paste -sd,
+    }
+    result=$(check_resources)
+    expect test "$(verdicts "$result")" = PASS,PASS,PASS,PASS,PASS
+    [[ $result != *'Crash kernel reservation'* ]]
+    printf '536870912\n' > "$CRASH_SIZE_FILE"
+    CPU_COUNT=4 MEMORY_KIB=3479528 ACTIVE_SWAP=4003836 ROOT_FREE=$((50478*1024))
+    HOME_FREE=$ROOT_FREE VAR_FREE=$ROOT_FREE
+    resources
+    result=$(validate_host_resources)
+    expect test "$(verdicts "$result")" = PASS,PASS,PASS,PASS,PASS
+    [[ $result == *'3397 MiB (3479528 KiB); minimum 3072 MiB (3 GiB)'* ]]
+    [[ $result == *'Crash kernel reservation: 512 MiB'* ]]
+    expect test "$WEB_DEFAULT" = 2
+    result=$(SWAP_GIB=4 resource_advice)
+    [[ $result == *'Existing swap is near or above 4 GiB'* ]]
+    ACTIVE_SWAP=0
+    resources
+    result=$(SWAP_GIB=4 resource_advice)
+    [[ $result == *'Selected swap target: 4 GiB'* ]]
+    result=$(SWAP_GIB=0 resource_advice)
+    [[ $result == *'Consider a 4 GiB swap target'* ]]
+
+    for bytes in 0 invalid 000512 9999999999999999999999; do
+        printf '%s\n' "$bytes" > "$CRASH_SIZE_FILE"
+        result=$(check_resources)
+        [[ $result != *'Crash kernel reservation'* ]]
+    done
+    CRASH_SIZE_FILE=$WORK
+    expect test "$(crash_kernel_bytes 2>"$WORK/crash-error")" = 0
+    expect test ! -s "$WORK/crash-error"
+    CRASH_SIZE_FILE=$WORK/crash-size
+    printf '536870912\n' > "$CRASH_SIZE_FILE"
+
+    CPU_COUNT=$MIN_CPU MEMORY_KIB=$MIN_RAM_KIB ROOT_FREE=$MIN_ROOT_KIB HOME_FREE=$MIN_DATA_KIB VAR_FREE=$MIN_DATA_KIB
+    result=$(check_resources)
+    expect test "$(verdicts "$result")" = PASS,PASS,PASS,PASS,PASS
+    for entry in 'CPU_COUNT 1 FAIL,PASS,PASS,PASS,PASS' \
+                 "MEMORY_KIB $((MIN_RAM_KIB-1)) PASS,FAIL,PASS,PASS,PASS" \
+                 "ROOT_FREE $((MIN_ROOT_KIB-1)) PASS,PASS,FAIL,PASS,PASS" \
+                 "HOME_FREE $((MIN_DATA_KIB-1)) PASS,PASS,PASS,FAIL,PASS" \
+                 "VAR_FREE $((MIN_DATA_KIB-1)) PASS,PASS,PASS,PASS,FAIL"; do
+        read -r key value expected <<< "$entry"
+        if result=$(export "$key=$value"; check_resources); then fail "Accepted insufficient $key"; fi
+        expect test "$(verdicts "$result")" = "$expected"
+    done
+    ACTIVE_SWAP=$((16*1024*1024))
+    if result=$(MEMORY_KIB=$((MIN_RAM_KIB-1)) check_resources); then
+        fail 'Counted swap or crash-kernel reservation toward the RAM minimum'
+    fi
+    expect test "$(verdicts "$result")" = PASS,FAIL,PASS,PASS,PASS
+    if result=$(CPU_COUNT=1 MEMORY_KIB=100 ROOT_FREE=100 HOME_FREE=100 VAR_FREE='' check_resources); then
+        fail 'Accepted inadequate resources with abundant swap'
+    fi
+    expect test "$(verdicts "$result")" = FAIL,FAIL,FAIL,FAIL,FAIL
+    [[ $result == *'filesystem containing /var: detected unavailable; minimum 8 GiB'* ]]
+)
+pass 'Resource preflight: T01/T04, exact boundaries, all failures, swap guidance and crash reservation handling'
+
 python3 - "$INSTALLER" "$WORK" <<'PY'
 import errno, os, pathlib, pty, select, shutil, subprocess, sys, termios, time
 
@@ -411,10 +506,10 @@ def run_pty(term, no_colour, name, script=code, replies=()):
                 break
             result += data
             if pending and pending[0][0] in result:
-                _, value = pending.pop(0)
-                while termios.tcgetattr(fd)[3] & termios.ECHO:
+                _, value, visible = pending.pop(0)
+                while visible is not None and bool(termios.tcgetattr(fd)[3] & termios.ECHO) != visible:
                     if time.monotonic() >= deadline:
-                        raise AssertionError("Secret prompt did not disable echo")
+                        raise AssertionError("Unexpected echo mode at prompt")
                     time.sleep(0.005)
                 os.write(fd, value + b"\n")
     finally:
@@ -426,8 +521,10 @@ def run_pty(term, no_colour, name, script=code, replies=()):
     if script == code:
         assert b"child command output" in log
         assert b"INFO  Neutral info" in result and b"SKIP  Not selected" in result
-    for _, value in replies:
-        assert value not in result and value not in log
+    for _, value, visible in replies:
+        if visible is not None:
+            assert (value in result) == visible
+            assert value not in log
     return result
 
 colour = run_pty("xterm", False, "styled.log")
@@ -441,17 +538,28 @@ assert b"\x1b" not in run_pty("xterm", True, "no-color.log")
 assert b"\x1b" not in run_pty("dumb", False, "term-dumb.log")
 secrets_code = '''source "$1"
 LOG=$2
+TMP=${2%/*}
+VERSION=16 PROFILE=4 APP_USER=fixture
+chown() { :; }
+readable_by() { :; }
 get_password ADMIN_PASSWORD "Frappe Administrator password"
-read_hidden GITHUB_PAT "GitHub PAT (hidden)"
-ask_valid repo "GitHub HTTPS repository URL" "" new_repo "Invalid repository." hidden
-[[ ${#ADMIN_PASSWORD} -ge 12 && ${#GITHUB_PAT} -ge 20 && -n $repo ]]
-pass "Hidden prompts accepted."
+standard_matrix
+custom_app
+[[ ${PRIVATE[custom-0]} == 2 ]]
+collect_git_credential "${URL[custom-0]#https://github.com/}"
+[[ -s $TMP/github.credential && ! ${GITHUB_PAT+x} ]]
+rm -- "$TMP/github.credential"
+pass "Repository and credential prompts accepted."
 '''
 prompt, dummy = b"Frappe Administrator password", b"test-fixture-TTY-password"
-run_pty("dumb", False, "hidden.log", secrets_code, (
-    (prompt + b" (at least 12 characters)", dummy), (b"Confirm " + prompt, dummy),
-    (b"GitHub PAT (hidden)", b"dummy_tty_token_0000000000"),
-    (b"GitHub HTTPS repository URL", b"https://github.com/example-org/fixture-secret-repo"),
+assert b"Repository and credential prompts accepted." in run_pty("dumb", False, "hidden.log", secrets_code, (
+    (prompt + b" (at least 12 characters)", dummy, False), (b"Confirm " + prompt, dummy, False),
+    (b"GitHub HTTPS repository URL", b"https://github.com/example-org/fixture-secret-repo", True),
+    (b"Git branch or release tag", b"main", None),
+    (b"Frappe app package name", b"auto", None),
+    (b"Select repository access", b"2", None),
+    (b"GitHub username for this private repository", b"fixture-user", True),
+    (b"GitHub PAT (hidden)", b"dummy_tty_token_0000000000", False),
 ))
 detached = '''source "$1"
 LOG=$2
@@ -468,7 +576,7 @@ assert b"Detached command has no input, tty or privilege escalation." in run_pty
     "dumb", False, "detached.log", detached
 )
 PY
-pass 'TTY presentation, hidden credentials and provisioning detached from terminal'
+pass 'TTY presentation, visible repository URL, hidden credentials and detached provisioning'
 
 python3 "$ROOT/tests/bootstrap_contract.py" "$INSTALLER" "$WORK"
 if [[ -n ${OSDUO_UPSTREAM_DIR:-} ]]; then
