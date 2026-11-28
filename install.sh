@@ -7,7 +7,7 @@ export LC_ALL=C
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset CDPATH ENV BASH_ENV
 
-RELEASE=1.0.0
+RELEASE=1.0.0-rc.2
 UV_VERSION=0.13.10
 UV_SHA=bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
 BENCH_VERSION=5.31.1
@@ -16,6 +16,12 @@ YARN_SHA=a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2
 WK_SHA=4f723b2691ad8638a9df960e0421d346d7315083e3583a334f33362280ddba15
 RUNTIME=/opt/osduo-frappe
 SOCKET_FILE=/var/lib/osduo-frappe/realtime/socketio.sock
+SWAP_FILE=/swapfile-osduo-frappe
+SWAP_FSTAB=/etc/fstab
+SWAP_SYSCTL=/etc/sysctl.d/99-osduo-frappe.conf
+DB_CONFIG=/etc/mysql/mariadb.conf.d/99-osduo-frappe.cnf
+QEMU_CHANNEL=/dev/virtio-ports/org.qemu.guest_agent.0
+SCHEDULER_PROCESSES=1
 STEP=configuration LOG='' TMP='' DB_ADMIN='' PACKAGE_POLICY=0 SSH_PORTS='' SSH_CLIENT_ADDR=''
 FAILURES=0 WARNINGS=0
 VERSION='' SITE='' SWAP_GIB=''
@@ -33,6 +39,23 @@ phase() { STEP=$*; say "== $STEP =="; }
 die() { say "FAIL  $*"; exit 1; }
 host_cmd() { "$@" >> "$LOG" 2>&1; }
 fetch_https() { curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 600 "$@"; }
+
+# Apply intentional modes rather than inheriting the credential-safe umask.
+# Stage in the target directory; never follow a destination symlink.
+write_config() {
+    local mode=$1 path=$2 owner=$3 group=$4 staged
+    [[ ! -L $path && ( ! -e $path || -f $path ) ]] || die "Unsafe configuration path: $path."
+    staged=$(mktemp -- "${path%/*}/.osduo.XXXXXXXX") || return 1
+    if ! cat > "$staged" || ! chown -- "$owner:$group" "$staged" ||
+       ! chmod -- "$mode" "$staged" || ! mv -fT -- "$staged" "$path"; then
+        rm -f -- "$staged"
+        return 1
+    fi
+}
+root_config() { write_config "$1" "$2" 0 0; }
+readable_by() {
+    runuser -u "$1" -- test -r "$2" || die "Service account $1 cannot read $2."
+}
 
 db_root() { /usr/bin/mariadb --no-defaults --protocol=socket --user=root --batch --skip-column-names "$@"; }
 drop_db_admin() {
@@ -148,10 +171,16 @@ set_versions() {
 resources() {
     CPU=$(getconf _NPROCESSORS_ONLN)
     RAM_KIB=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo)
-    SWAP_KIB=$(awk '/^SwapTotal:/ {print $2; exit}' /proc/meminfo)
+    SWAP_KIB=$(active_swap_kib)
     DISK_KIB=$(df -Pk / | awk 'END {print $4}')
     WEB_DEFAULT=2
     (( CPU < 4 || RAM_KIB < 7500000 )) || WEB_DEFAULT=4
+}
+active_swap_kib() { awk '/^SwapTotal:/ {print $2; exit}' /proc/meminfo; }
+swap_acceptable() { (( $1 * 100 >= $2 * 95 )); }
+background_processes() { printf '%s\n' "$((2 * BACK_WORKERS))"; }
+worker_summary() {
+    say "Gunicorn workers: $WEB_WORKERS; workers per background group: $BACK_WORKERS; total background worker processes: $(background_processes); scheduler processes: $SCHEDULER_PROCESSES."
 }
 
 standard_matrix() {
@@ -261,9 +290,14 @@ collect() {
     fi
     printf 'Host capacity: %s CPU, %s MiB RAM, %s MiB active swap, %s MiB free on /.\n' \
         "$CPU" "$((RAM_KIB/1024))" "$((SWAP_KIB/1024))" "$((DISK_KIB/1024))"
-    choose SWAP_GIB 'Minimum swap target GiB (0 leaves swap alone)' 4 '^([0-9]|1[0-6])$'
+    choose SWAP_GIB 'Swap target GiB (0 leaves allocation unchanged)' 4 '^([0-9]|1[0-6])$'
     choose WEB_WORKERS 'Gunicorn workers' "$WEB_DEFAULT" '^[1-8]$'
-    choose BACK_WORKERS 'Background workers per group (one short/default group, one long/default/short group)' 1 '^[1-4]$'
+    printf '%s\n' \
+        'Background workers process scheduled jobs, emails, reports, imports and other asynchronous tasks.' \
+        'Suggested starting points (not requirements): 1 per group for a lightweight server (~4 GB RAM),' \
+        '2 per group for a standard server (~8 GB), or 3 per group for higher workloads (~16 GB or more).' \
+        'There are two worker groups, so the total number of background worker processes is twice your selection.'
+    choose BACK_WORKERS 'Background workers per group' 1 '^[1-4]$'
 }
 summary() {
     local app mode=development
@@ -272,8 +306,11 @@ summary() {
     printf 'Python %s, Node %s, MariaDB %s (%s), Redis %s, Yarn %s, PDF %s\n' \
         "$PYTHON_SERIES" "$NODE_MAJOR" "$DB_SERIES" "$DB_ORIGIN" "$REDIS_MAJOR" "$YARN_VERSION" "$PDF"
     printf 'Site: %s; new Linux user: %s; timezone: %s; developer mode: %s\n' "$SITE" "$APP_USER" "$TIMEZONE" "$DEVELOPER"
-    printf 'Swap target: %s GiB; Gunicorn: %s; background per group: %s; UFW: %s; Fail2ban: %s; HTTPS: %s\n' \
-        "$SWAP_GIB" "$WEB_WORKERS" "$BACK_WORKERS" "$FIREWALL" "$BAN" "$([[ $TLS == 2 ]] && echo yes || echo no)"
+    worker_summary
+    printf 'Swap target: %s GiB; active on this host: %s MiB; UFW: %s; Fail2ban: %s; HTTPS: %s\n' \
+        "$SWAP_GIB" "$((SWAP_KIB/1024))" "$FIREWALL" "$BAN" "$([[ $TLS == 2 ]] && echo yes || echo no)"
+    printf '%s\n' 'Swap allocation: zero leaves it unchanged; existing swap at or within 5% below target is accepted.' \
+        'Below that tolerance, the installer offers to add only the deficit if filesystem and disk checks pass.'
     printf '%s\n' "  frappe @ version-$VERSION [site]"
     for app in "${APPS[@]}"; do printf '  %s @ %s [site]\n' "$app" "${REF[$app]}"; done
     for app in "${CUSTOM[@]}"; do
@@ -291,7 +328,7 @@ occupied_ports() {
     ' /proc/net/tcp /proc/net/tcp6
 }
 preflight() {
-    local path pkg state existing unit
+    local path pkg existing unit
     [[ -d /run/systemd/system && $(cat /proc/1/comm) == systemd ]] || die 'A booted systemd server is required.'
     [[ $(readlink -f /home) == /home && $(stat -c '%u:%a' /home) =~ ^0:(755|751|711|750|700)$ ]] ||
         die 'Expected a root-owned, non-writable /home directory, not a symlink.'
@@ -311,9 +348,10 @@ preflight() {
     [[ -z $existing ]] || die 'Existing Bench or Frappe configuration detected.'
     for pkg in mariadb-server mysql-server mysql-server-core-8.0 mysql-server-core-8.4 \
         postgresql nginx nginx-core apache2 caddy supervisor redis-server valkey-server; do
-        state=$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null || :)
-        [[ $state != installed && $state != unpacked && $state != half-configured ]] ||
-            die "Existing or incomplete $pkg installation."
+        case $(package_status "$pkg" || :) in
+            ''|not-installed|config-files) ;;
+            *) die "Existing or incomplete $pkg installation." ;;
+        esac
     done
     for unit in mariadb mysql postgresql nginx apache2 redis-server valkey-server supervisor; do
         if systemctl is-active --quiet "$unit"; then die "Existing service $unit is running."; fi
@@ -329,19 +367,27 @@ preflight() {
 }
 
 start_log() {
-    install -d -m 0700 /var/log/osduo-frappe
+    install -d -m 0700 -o root -g root /var/log/osduo-frappe
     LOG=/var/log/osduo-frappe/install.log
-    : > "$LOG"
+    root_config 0600 "$LOG" </dev/null
     TMP=$(mktemp -d /run/osduo-frappe.XXXXXXXX)
     chmod 0711 "$TMP"
     say "OSDuo $RELEASE: Ubuntu $TARGET, Frappe v$VERSION, $SITE; private repository URLs are omitted."
 }
 apt_do() { host_cmd apt-get -o DPkg::Lock::Timeout=90 "$@"; }
+package_status() { dpkg-query -W -f='${db:Status-Status}' -- "$1" 2>/dev/null; }
+package_installed() { [[ $(package_status "$1") == installed ]]; }
+apt_candidate() {
+    # Consume all input so apt-cache cannot get SIGPIPE under pipefail.
+    apt-cache policy "$1" | awk '
+        $1 == "Candidate:" { count++; value=$2 }
+        END { if (count != 1 || value == "" || value == "(none)") exit 1; print value }
+    '
+}
 apt_check() {
     local pkg candidate
     for pkg in "$@"; do
-        candidate=$(apt-cache policy "$pkg" | awk '/Candidate:/ {print $2}')
-        [[ -n $candidate && $candidate != '(none)' ]] || die "No APT candidate for $pkg on $SUITE. Check signed release sources (including universe)."
+        candidate=$(apt_candidate "$pkg") || die "No APT candidate for $pkg on $SUITE. Check signed release sources (including universe)."
         printf 'APT candidate: %s %s\n' "$pkg" "$candidate" >> "$LOG"
     done
 }
@@ -349,6 +395,11 @@ apt_install() {
     apt_check "$@"
     apt_do -s --no-remove --no-install-recommends install "$@" || die 'APT dependency simulation failed; see the restricted log.'
     apt_do -y --no-remove --no-install-recommends install "$@"
+    verify_packages "$@"
+}
+verify_packages() {
+    local pkg
+    for pkg; do package_installed "$pkg" || die "APT did not leave $pkg in the installed state."; done
 }
 repo_key() {
     local url=$1 fingerprint=$2 name=$3 got
@@ -357,7 +408,7 @@ repo_key() {
         awk -F: '$1=="pub"{p=1;next} p && $1=="fpr"{print $10;p=0}')
     [[ $got == "$fingerprint" ]] || die "Unexpected $name signing key fingerprint."
     gpg --batch --homedir "$TMP/gnupg" --dearmor < "$TMP/$name.asc" > "$TMP/$name.gpg"
-    install -m 0644 "$TMP/$name.gpg" "/etc/apt/keyrings/osduo-$name.gpg"
+    root_config 0644 "/etc/apt/keyrings/osduo-$name.gpg" < "$TMP/$name.gpg"
 }
 block_package_services() {
     if [[ -e /usr/sbin/policy-rc.d || -L /usr/sbin/policy-rc.d ]]; then
@@ -373,6 +424,7 @@ exit 0
 SH
     )
     PACKAGE_POLICY=1
+    chown root:root /usr/sbin/policy-rc.d
     chmod 0755 /usr/sbin/policy-rc.d
 }
 remove_package_policy() {
@@ -390,32 +442,70 @@ cache = apt.Cache()
 for name in names:
     c = cache[name].candidate if name in cache else None
     if c is None or not c.version.split(":", 1)[-1].startswith(series + "."):
-        sys.exit(f"Unexpected {name} candidate; expected series {series}.")
+        sys.exit(f"Unexpected {name} candidate: {c.version if c else 'none'}; expected series {series}.")
     origins = [o for o in c.origins if o.site or o.archive != "now"]
     if not origins or not all(o.trusted and o.origin == origin and (host == "-" or o.site == host)
                               for o in origins):
-        sys.exit(f"Unexpected APT origin for {name}; expected {origin}.")
+        actual = ", ".join(f"{o.origin}@{o.site} (trusted={o.trusted})" for o in origins) or "none"
+        sys.exit(f"Unexpected APT origin for {name}: {actual}; expected trusted {origin}, host {host}.")
 PY
+}
+qemu_guest() { [[ $1 == kvm || $1 == qemu ]]; }
+install_qemu_agent() {
+    qemu_guest "$1" || return 0
+    if package_installed qemu-guest-agent; then return 0; fi
+    local candidate
+    if ! candidate=$(apt_candidate qemu-guest-agent); then
+        warn 'QEMU guest agent package is unavailable (no APT candidate).'
+    elif ! apt_do -s --no-remove --no-install-recommends install qemu-guest-agent ||
+         ! apt_do -y --no-remove --no-install-recommends install qemu-guest-agent; then
+        warn "Optional QEMU guest agent $candidate could not be installed; see the restricted log."
+    fi
+}
+start_qemu_agent() {
+    qemu_guest "$1" || return 0
+    local unit=qemu-guest-agent.service load
+    if ! package_installed qemu-guest-agent; then
+        say 'SKIP  QEMU guest agent service: package is not installed.'
+        return 0
+    fi
+    say 'PASS  qemu-guest-agent package is installed.'
+    if [[ ! -c $QEMU_CHANNEL ]]; then
+        warn 'QEMU guest agent channel absent; enable it at the hypervisor if required.'
+        return 0
+    fi
+    load=$(systemctl show --property=LoadState --value "$unit" 2>/dev/null) || load=unknown
+    case $load in
+        loaded)
+            # Ubuntu packages use device-driven activation; do not enable or replace the unit.
+            if systemctl is-active --quiet "$unit" ||
+               { host_cmd systemctl start "$unit" && systemctl is-active --quiet "$unit"; }; then
+                say 'PASS  QEMU guest agent service is active.'
+            else warn 'QEMU guest agent service is not active after startup; inspect its journal.'; fi ;;
+        not-found) warn 'QEMU guest agent systemd unit is missing; no startup attempted.' ;;
+        *) warn "QEMU guest agent systemd unit is not loadable ($load); no startup attempted." ;;
+    esac
 }
 package_setup() {
     export DEBIAN_FRONTEND=noninteractive
     apt_do -o APT::Update::Error-Mode=any update
     apt_install ca-certificates curl git gpg python3 python3-apt
-    install -d -m 0700 "$TMP/gnupg"
-    install -d -m 0755 /etc/apt/keyrings
+    install -d -m 0700 -o root -g root "$TMP/gnupg"
+    install -d -m 0755 -o root -g root /etc/apt/keyrings
     if [[ $DB_ORIGIN == MariaDB ]]; then
         repo_key https://mariadb.org/mariadb_release_signing_key.pgp \
             177F4010FE56CA3336300305F1656F24C74CD1D8 mariadb
-        printf '%s\n' "deb [arch=amd64 signed-by=/etc/apt/keyrings/osduo-mariadb.gpg] https://dlm.mariadb.com/repo/mariadb-server/11.8/repo/ubuntu $SUITE main" \
-            > /etc/apt/sources.list.d/osduo-mariadb.list
-        chmod 0644 /etc/apt/sources.list.d/osduo-mariadb.list
+        root_config 0644 /etc/apt/sources.list.d/osduo-mariadb.list <<< \
+            "deb [arch=amd64 signed-by=/etc/apt/keyrings/osduo-mariadb.gpg] https://dlm.mariadb.com/repo/mariadb-server/11.8/repo/ubuntu $SUITE main"
     fi
     if [[ $PDF == chromium ]]; then
         repo_key https://dl.google.com/linux/linux_signing_key.pub EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796 chrome
-        printf '%s\n' 'deb [arch=amd64 signed-by=/etc/apt/keyrings/osduo-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main' \
-            > /etc/apt/sources.list.d/osduo-chrome.list
-        printf '%s\n' 'repo_add_once="false"' 'repo_reenable_on_distupgrade="false"' > /etc/default/google-chrome
-        chmod 0644 /etc/apt/sources.list.d/osduo-chrome.list /etc/default/google-chrome
+        root_config 0644 /etc/apt/sources.list.d/osduo-chrome.list <<< \
+            'deb [arch=amd64 signed-by=/etc/apt/keyrings/osduo-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main'
+        root_config 0644 /etc/default/google-chrome <<'CONF'
+repo_add_once="false"
+repo_reenable_on_distupgrade="false"
+CONF
     fi
     if [[ $DB_ORIGIN == MariaDB || $PDF == chromium ]]; then
         apt_do -o APT::Update::Error-Mode=any update
@@ -441,11 +531,6 @@ package_setup() {
     [[ $BAN != y ]] || PKGS+=(fail2ban nftables python3-systemd)
     local virt
     virt=$(systemd-detect-virt --vm || :)
-    if [[ $virt == kvm || $virt == qemu ]]; then
-        if [[ $(apt-cache policy qemu-guest-agent) == *'Candidate:'* && $(apt-cache policy qemu-guest-agent) != *'(none)'* ]]; then
-            PKGS+=(qemu-guest-agent)
-        else warn 'QEMU guest agent package is unavailable.'; fi
-    fi
     block_package_services
     if [[ $PDF == wkhtmltopdf ]]; then
         # Let APT solve versioned t64 Provides against the current release, not Jammy sources.
@@ -453,44 +538,96 @@ package_setup() {
         apt_do -s --no-remove --no-install-recommends install "${PKGS[@]}" "$TMP/$wk" ||
             die 'Patched-Qt package does not resolve on this host; no fallback to unpatched wkhtmltopdf.'
         apt_do -y --no-remove --no-install-recommends install "${PKGS[@]}" "$TMP/$wk"
+        verify_packages "${PKGS[@]}" wkhtmltox
     else
         apt_install "${PKGS[@]}"
     fi
+    install_qemu_agent "$virt"
     remove_package_policy
     host_cmd systemctl disable --now redis-server
-    if [[ $virt == kvm || $virt == qemu ]]; then
-        if [[ -e /dev/virtio-ports/org.qemu.guest_agent.0 ]]; then
-            host_cmd systemctl start qemu-guest-agent || warn 'QEMU guest agent could not start; inspect its journal.'
-        else warn 'QEMU guest agent channel absent; enable it at the hypervisor if required.'; fi
-    fi
+    start_qemu_agent "$virt"
 }
 
+swap_fstab_entries() {
+    awk -v path="$SWAP_FILE" '$1 == path { n++ } END { print n+0 }' "$SWAP_FSTAB"
+}
+swap_allocation_safe() {
+    local bytes=$1 entries free fs
+    if [[ -e $SWAP_FILE || -L $SWAP_FILE || ! -f $SWAP_FSTAB || -L $SWAP_FSTAB ]] ||
+       ! entries=$(swap_fstab_entries) || [[ $entries != 0 ]]; then
+        warn 'Swap allocation skipped: supplemental file or fstab entry already exists, or fstab is unsafe.'
+        return 1
+    fi
+    if ! fs=$(findmnt -n -o FSTYPE -T "${SWAP_FILE%/*}/") ||
+       ! free=$(df -Pk "${SWAP_FILE%/*}/" | awk 'END {print $4}') ||
+       [[ $fs != ext4 || ! $free =~ ^[0-9]+$ ]] || (( free*1024 < bytes+12*1024**3 )); then
+        warn 'Swap allocation skipped: ext4 and at least 12 GiB free after allocation are required.'
+        return 1
+    fi
+}
+allocate_swap() {
+    local bytes=$1 target=$2 active names
+    # Recheck after confirmation. Never overwrite an existing file or follow a symlink.
+    swap_allocation_safe "$bytes" || return 0
+    (set -o noclobber; : > "$SWAP_FILE") || die 'Could not create a new supplemental swap file.'
+    chown root:root "$SWAP_FILE"
+    chmod 0600 "$SWAP_FILE"
+    if ! host_cmd dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$bytes" iflag=count_bytes conv=fsync ||
+       ! host_cmd mkswap "$SWAP_FILE" || ! host_cmd swapon "$SWAP_FILE"; then
+        rm -f -- "$SWAP_FILE"
+        die 'Could not activate the supplemental swap file; existing swap was not changed.'
+    fi
+    active=$(active_swap_kib)
+    names=$(swapon --show=NAME --noheadings --raw)
+    if ! grep -Fxq -- "$SWAP_FILE" <<< "$names" || (( active < target )); then
+        die "Supplemental swap verification failed: requested $((target/1024)) MiB, active $((active/1024)) MiB. Check active swap before editing fstab."
+    fi
+    [[ -f $SWAP_FSTAB && ! -L $SWAP_FSTAB && $(swap_fstab_entries) == 0 ]] ||
+        die 'Swap fstab path changed or the supplemental entry appeared during allocation; not editing fstab.'
+    printf '\n%s none swap sw 0 0\n' "$SWAP_FILE" >> "$SWAP_FSTAB"
+    [[ $(swap_fstab_entries) == 1 ]] || die 'Could not verify the persistent supplemental swap entry.'
+    say "PASS  Swap is active and persistent: requested $((target/1024)) MiB, active $((active/1024)) MiB."
+}
 prepare_swap() {
-    local file=/swapfile-osduo-frappe mib free
-    if (( SWAP_GIB > 0 && SWAP_KIB < SWAP_GIB*1024*1024 )); then
-        mib=$(( (SWAP_GIB*1024*1024 - SWAP_KIB + 1023)/1024 ))
-        free=$(df -Pk / | awk 'END {print $4}')
-        if awk '$1 !~ /^#/ && $3=="swap" {f=1} END {exit !f}' /etc/fstab ||
-           [[ -e $file || -L $file ]]; then
-            warn 'Existing swap configuration preserved; add any deficit manually.'
-        elif [[ $(findmnt -n -o FSTYPE -T /) != ext4 ]] || (( free < (mib+12288)*1024 )); then
-            warn 'Swap not extended: automatic allocation requires ext4 and 12 GiB free after allocation.'
-        else
-            (set -o noclobber; : > "$file")
-            host_cmd dd if=/dev/zero of="$file" bs=1M count="$mib" conv=fsync
-            host_cmd mkswap "$file"
-            host_cmd swapon "$file"
-            printf '\n%s none swap sw 0 0\n' "$file" >> /etc/fstab
+    local target=$((SWAP_GIB*1024*1024)) active deficit pagesize bytes accept
+    active=$(active_swap_kib)
+    if (( target == 0 )); then
+        say "PASS  Swap allocation unchanged (target 0; existing $((active/1024)) MiB active)."
+    elif swap_acceptable "$active" "$target"; then
+        say "PASS  Existing swap accepted: requested $((target/1024)) MiB, existing $((active/1024)) MiB active (at target or within 5%)."
+    else
+        deficit=$((target-active))
+        say "Swap requested: $((target/1024)) MiB; existing: $((active/1024)) MiB; deficit: $(((deficit+1023)/1024)) MiB (rounded up)."
+        pagesize=$(getconf PAGESIZE)
+        # Round up to whole pages and include the swap header page.
+        bytes=$(( ((deficit*1024+pagesize-1)/pagesize+1)*pagesize ))
+        if swap_allocation_safe "$bytes"; then
+            choose accept 'Create persistent supplemental swap for the deficit? (y/n)' n '^[yn]$'
+            if [[ $accept == y ]]; then allocate_swap "$bytes" "$target"; else
+                say 'SKIP  Supplement declined; existing swap allocation preserved.'
+            fi
         fi
     fi
-    printf '%s\n' 'vm.swappiness = 10' > /etc/sysctl.d/99-osduo-frappe.conf
-    chmod 0644 /etc/sysctl.d/99-osduo-frappe.conf
-    host_cmd sysctl -p /etc/sysctl.d/99-osduo-frappe.conf
+    root_config 0644 "$SWAP_SYSCTL" <<< 'vm.swappiness = 10'
+    host_cmd sysctl -p "$SWAP_SYSCTL"
+    say 'PASS  Swap configuration complete; swappiness set to 10.'
 }
+configure_timezone() {
+    host_cmd timedatectl set-timezone "$TIMEZONE"
+    say "PASS  Server timezone configured: $TIMEZONE."
+}
+password_prompt() {
+    say "Set the Linux login password for user '$APP_USER'."
+    say 'This password is used for Linux authentication and authorized sudo operations. It is not the Frappe Administrator password or MariaDB password.'
+}
+set_login_password() { passwd "$1" </dev/tty >/dev/tty 2>/dev/tty; }
 make_user() {
+    say "Creating Linux application account: $APP_USER"
     host_cmd useradd -m -U -d "$APP_HOME" -s /bin/bash -G sudo -- "$APP_USER"
+    chown "$APP_USER:$APP_USER" "$APP_HOME"
     chmod 0700 "$APP_HOME"
-    passwd "$APP_USER" </dev/tty >/dev/tty 2>/dev/tty
+    password_prompt
+    set_login_password "$APP_USER"
     runuser -u "$APP_USER" -- env -i HOME="$APP_HOME" PATH=/usr/bin:/bin bash -s <<'SH'
 set -eu
 umask 077
@@ -499,6 +636,7 @@ for f in .profile .bashrc; do
 done
 SH
     APP_PATH="$APP_HOME/.local/bin:$RUNTIME/bin:/usr/local/bin:/usr/bin:/bin"
+    say "PASS  Linux application account $APP_USER is configured with password-protected sudo access."
 }
 app_at() {
     local dir=$1; shift
@@ -511,7 +649,7 @@ bench() { app_at "$BENCH_DIR" "$APP_HOME/.local/bin/bench" "$@"; }
 quiet_bench() { bench "$@" </dev/null >/dev/null 2>&1; }
 install_runtimes() {
     local node_base node_archive sha
-    install -d -m 0755 "$RUNTIME"/{bin,node,yarn}
+    install -d -m 0755 -o root -g root "$RUNTIME" "$RUNTIME"/{bin,node,yarn}
     node_base=https://nodejs.org/dist/latest-v$NODE_MAJOR.x
     fetch_https "$node_base/SHASUMS256.txt" -o "$TMP/node-sums"
     node_archive=$(awk -v major="$NODE_MAJOR" '$2 ~ "^node-v"major"\\.[0-9]+\\.[0-9]+-linux-x64\\.tar\\.xz$" {print $2}' "$TMP/node-sums")
@@ -535,6 +673,7 @@ install_runtimes() {
     app_at "$APP_HOME" uv python install "$PYTHON_SERIES" >> "$LOG" 2>&1
     APP_PYTHON=$(app_at "$APP_HOME" uv python find --managed-python --no-python-downloads "$PYTHON_SERIES")
     [[ $APP_PYTHON == "$APP_HOME/"* ]]
+    app_at "$APP_HOME" test -x "$APP_PYTHON"
     app_at "$APP_HOME" uv tool install --python "$APP_PYTHON" --with packaging "frappe-bench==$BENCH_VERSION" >> "$LOG" 2>&1
     host_cmd runuser -l "$APP_USER" -c 'command -v bench && bench --version'
 }
@@ -542,7 +681,7 @@ install_runtimes() {
 # Git sends only a matching HTTPS credential request to this read-only helper.
 # The helper is passed to Git for ls-remote/clone only, never to package scripts.
 write_git_helper() {
-    cat > "$TMP/git-credential-osduo" <<'SH'
+    root_config 0755 "$TMP/git-credential-osduo" <<'SH'
 #!/bin/bash
 set +x
 set -eu
@@ -560,7 +699,6 @@ done
 } < "${0%/*}/github.credential"
 printf 'username=%s\npassword=%s\n' "$login" "$token"
 SH
-    chmod 0755 "$TMP/git-credential-osduo"
 }
 write_git_credential() {
     local repo=$1 login=$2
@@ -575,7 +713,8 @@ collect_git_credential() {
     [[ $GITHUB_PAT =~ ^[A-Za-z0-9_]{20,255}$ ]] || die 'Invalid GitHub PAT format.'
     write_git_credential "$repo" "$login"
     unset GITHUB_PAT
-    chown "$APP_USER" "$TMP/github.credential"
+    chown "$APP_USER:$APP_USER" "$TMP/github.credential"
+    readable_by "$APP_USER" "$TMP/github.credential"
 }
 git_fetch() {
     local helper=$1; shift
@@ -725,24 +864,61 @@ prepare_app_repos() {
     say "PASS  Verified repository refs and resolved app order: frappe ${ORDER[*]}"
 }
 
-configure_database() {
-    cat > /etc/mysql/mariadb.conf.d/99-osduo-frappe.cnf <<'CNF'
+write_mariadb_config() {
+    root_config 0644 "$DB_CONFIG" <<'CNF'
 [mysqld]
 bind-address = 127.0.0.1
 character-set-server = utf8mb4
 collation-server = utf8mb4_unicode_ci
 local_infile = 0
 CNF
+}
+db_parameter() {
+    local label=$1 query=$2 expected=$3 match=${4:-exact} value
+    if ! value=$(db_root -e "$query" 2>/dev/null); then
+        say "FAIL  MariaDB $label: expected $expected; actual unavailable (socket query failed)."
+        return 1
+    fi
+    case $match in
+        series) [[ $value == "$expected."* ]] ;;
+        socket) [[ $value == /* && -S $value ]] ;;
+        exact) [[ $value == "$expected" ]] ;;
+    esac && {
+        if [[ $match == socket ]]; then DB_SOCKET=$value; fi
+        say "PASS  MariaDB $label: $value."
+        return 0
+    }
+    say "FAIL  MariaDB $label: expected $expected; actual ${value:-<empty>}."
+    return 1
+}
+validate_database() {
+    local failed=0
+    db_parameter 'version series' 'SELECT VERSION()' "$DB_SERIES" series || failed=1
+    db_parameter 'bind address' 'SELECT @@bind_address' 127.0.0.1 || failed=1
+    db_parameter 'port' 'SELECT @@port' 3306 || failed=1
+    db_parameter 'character set' 'SELECT @@character_set_server' utf8mb4 || failed=1
+    db_parameter 'collation' 'SELECT @@collation_server' utf8mb4_unicode_ci || failed=1
+    db_parameter 'local_infile' "SELECT IF(@@local_infile, 'ON', 'OFF')" OFF || failed=1
+    db_parameter 'Unix socket' 'SELECT @@socket' 'an absolute path to an available Unix socket' socket || failed=1
+    # The no-defaults Unix socket connection must actually authenticate the OS root
+    # user, not merely find unix_socket listed as an alternative login plugin.
+    db_parameter 'root Unix socket authentication' \
+        "SELECT CONCAT(CURRENT_USER(), ' / OS user ', COALESCE(NULLIF(@@external_user,''), '<none>'))" \
+        'root@localhost / OS user root' || failed=1
+    if [[ ${1-} == before-site ]]; then
+        db_parameter 'non-system database count' \
+            "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name NOT IN ('mysql','information_schema','performance_schema','sys')" \
+            0 || failed=1
+    fi
+    (( failed == 0 ))
+}
+configure_database() {
+    write_mariadb_config
+    readable_by mysql "$DB_CONFIG"
+    say 'PASS  MariaDB configuration is root-owned (0644) and readable by mysql.'
     host_cmd systemctl enable mariadb supervisor
     host_cmd systemctl restart mariadb supervisor
-    local result
-    result=$(db_root -e 'SELECT VERSION(), @@bind_address, @@port, @@character_set_server, @@collation_server')
-    [[ $result == "$DB_SERIES."*$'\t127.0.0.1\t3306\tutf8mb4\tutf8mb4_unicode_ci' ]] ||
-        die 'MariaDB runtime version or binding does not match the selected configuration.'
-    [[ $(db_root -e "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name NOT IN ('mysql','information_schema','performance_schema','sys')" ) == 0 ]] ||
-        die 'Unexpected non-system database detected. No site was created.'
-    DB_SOCKET=$(db_root -e 'SELECT @@socket')
-    [[ $DB_SOCKET == /* && -S $DB_SOCKET ]] || die 'MariaDB socket is not available.'
+    validate_database before-site || die 'MariaDB runtime validation failed. No site was created.'
 }
 init_bench() {
     local rev
@@ -816,12 +992,24 @@ retry() {
     return 1
 }
 start_redis() {
+    write_redis_supervisor_config /etc/supervisor/conf.d/osduo-redis.conf
+    host_cmd supervisorctl update
+    if ! retry 30 1 redis_ready 13000 || ! retry 30 1 redis_ready 11000; then
+        die 'Bench Redis is not ready.'
+    fi
+}
+write_redis_supervisor_config() {
+    local rendered
+    rendered=$(render_redis_services) || return 1
+    root_config 0640 "$1" <<< "$rendered"
+}
+render_redis_services() {
     local kind port
     for kind in cache queue; do
         if [[ $kind == cache ]]; then port=13000; else port=11000; fi
-        app_at "$BENCH_DIR" mkdir -m 0700 -- "config/redis-$kind"
+        app_at "$BENCH_DIR" mkdir -m 0700 -- "config/redis-$kind" || return 1
         # shellcheck disable=SC2016
-        app_at "$BENCH_DIR" bash -c 'cat > "config/redis-$1.conf"' bash "$kind" <<CONF
+        app_at "$BENCH_DIR" bash -c 'cat > "config/redis-$1.conf" && chmod 0600 "config/redis-$1.conf"' bash "$kind" <<CONF || return 1
 bind 127.0.0.1
 protected-mode yes
 port $port
@@ -832,13 +1020,10 @@ appendonly $([[ $kind == queue ]] && echo yes || echo no)
 maxmemory-policy $([[ $kind == cache ]] && echo allkeys-lru || echo noeviction)
 maxmemory $([[ $kind == cache ]] && echo 192mb || echo 0)
 CONF
+        app_at "$BENCH_DIR" test -r "config/redis-$kind.conf" || return 1
         supervisor_program "redis-$kind" "/usr/bin/redis-server $BENCH_DIR/config/redis-$kind.conf" \
             "$BENCH_DIR" 10 30 1
-    done > /etc/supervisor/conf.d/osduo-redis.conf
-    host_cmd supervisorctl update
-    if ! retry 30 1 redis_ready 13000 || ! retry 30 1 redis_ready 11000; then
-        die 'Bench Redis is not ready.'
-    fi
+    done
 }
 
 create_database() {
@@ -1075,11 +1260,14 @@ for path in uploads:
     tree(path, defaults=True)
 PY
     app_at "$BENCH_DIR" chmod 0600 sites/common_site_config.json "$SITE_DIR/site_config.json"
+    readable_by www-data "$BENCH_DIR/sites$ASSET_PATH"
+    if runuser -u www-data -- test -r "$SITE_DIR/site_config.json" ||
+       runuser -u www-data -- test -r "$BENCH_DIR/sites/common_site_config.json"; then
+        die 'Nginx service account can read a protected site configuration.'
+    fi
 }
-start_application_services() {
-    install -d -m 0755 /var/lib/osduo-frappe
-    install -d -m 2750 -o "$APP_USER" -g www-data /var/lib/osduo-frappe/realtime
-    cat > "$RUNTIME/socketio.py" <<'PY'
+write_realtime_launcher() {
+    root_config 0644 "$1" <<'PY'
 import errno, os, socket, stat, sys
 
 sock, node, entry = sys.argv[1:]
@@ -1097,16 +1285,28 @@ if os.path.lexists(sock):
     os.unlink(sock)
 os.execv(node, [node, entry])
 PY
+}
+write_app_supervisor_config() {
+    local supervisor_conf=$1
     local cli=$APP_HOME/.local/bin/bench
     {
         supervisor_program web "$BENCH_DIR/env/bin/gunicorn -b 127.0.0.1:8000 -w $WEB_WORKERS -t 120 --graceful-timeout 30 --max-requests 2500 --max-requests-jitter 250 --preload frappe.app:application" \
             "$BENCH_DIR/sites" 20 45 1
         supervisor_program socketio "/usr/bin/python3 $RUNTIME/socketio.py $SOCKET_FILE $RUNTIME/bin/node $BENCH_DIR/apps/frappe/socketio.js" \
             "$BENCH_DIR" 30 30 1 0007
-        supervisor_program schedule "$cli schedule" "$BENCH_DIR" 40 30 1
+        supervisor_program schedule "$cli schedule" "$BENCH_DIR" 40 30 "$SCHEDULER_PROCESSES"
         supervisor_program worker-short "$cli worker --queue short,default" "$BENCH_DIR" 40 360 "$BACK_WORKERS"
         supervisor_program worker-long "$cli worker --queue long,default,short" "$BENCH_DIR" 40 1560 "$BACK_WORKERS"
-    } > /etc/supervisor/conf.d/osduo-app.conf
+    } | root_config 0640 "$supervisor_conf"
+}
+start_application_services() {
+    install -d -m 0755 -o root -g root /var/lib/osduo-frappe
+    install -d -m 2750 -o "$APP_USER" -g www-data /var/lib/osduo-frappe/realtime
+    runuser -u www-data -- test -x /var/lib/osduo-frappe/realtime ||
+        die 'Nginx service account cannot traverse the realtime socket directory.'
+    write_realtime_launcher "$RUNTIME/socketio.py"
+    readable_by "$APP_USER" "$RUNTIME/socketio.py"
+    write_app_supervisor_config /etc/supervisor/conf.d/osduo-app.conf
     host_cmd supervisorctl update
 }
 find_ssh() {
@@ -1174,7 +1374,8 @@ configure_firewall() {
         if [[ -z $comma_ports ]]; then
             warn 'Fail2ban SSH jail skipped: no SSH listener was found.'
         else
-            cat > /etc/fail2ban/jail.d/osduo-sshd.local <<CONF
+            {
+                cat <<CONF
 [sshd]
 enabled = true
 backend = systemd
@@ -1182,8 +1383,11 @@ port = $comma_ports
 banaction = nftables-multiport
 maxretry = 6
 CONF
+                if [[ $SSH_CLIENT_ADDR =~ ^[a-fA-F0-9:.]+$ ]]; then
+                    printf 'ignoreip = 127.0.0.1/8 ::1 %s\n' "$SSH_CLIENT_ADDR"
+                fi
+            } | root_config 0640 /etc/fail2ban/jail.d/osduo-sshd.local
             if [[ $SSH_CLIENT_ADDR =~ ^[a-fA-F0-9:.]+$ ]]; then
-                printf 'ignoreip = 127.0.0.1/8 ::1 %s\n' "$SSH_CLIENT_ADDR" >> /etc/fail2ban/jail.d/osduo-sshd.local
                 warn 'Current administrative SSH client IP excluded from the Fail2ban jail; review this exemption.'
             fi
             host_cmd fail2ban-client -t
@@ -1334,14 +1538,21 @@ NGINX
 }
 NGINX
 }
+write_nginx_site_config() { render_nginx "$1" | root_config 0644 "$2"; }
+write_nginx_log_config() {
+    root_config 0644 "$1" <<'NGINX'
+log_format main '$remote_addr [$time_local] "$request_method $uri $server_protocol" '
+                '$status $body_bytes_sent';
+NGINX
+}
 activate_nginx() {
     local scheme=$1 nginx_conf=/etc/nginx/conf.d/10-osduo-frappe.conf
     local old=$TMP/nginx.last
     [[ ! -f $nginx_conf ]] || cp -- "$nginx_conf" "$old"
-    render_nginx "$scheme" > "$nginx_conf"
+    write_nginx_site_config "$scheme" "$nginx_conf"
     if ! host_cmd nginx -t || ! host_cmd systemctl enable --now nginx || ! host_cmd systemctl reload nginx; then
         if [[ -f $old ]]; then
-            cp -- "$old" "$nginx_conf"
+            root_config 0644 "$nginx_conf" < "$old"
             if ! host_cmd nginx -t || ! host_cmd systemctl reload nginx; then
                 warn 'Could not re-activate the previous Nginx configuration.'
             fi
@@ -1353,11 +1564,14 @@ activate_nginx() {
     rm -f -- "$old"
 }
 start_nginx() {
-    install -d -m 0755 /var/lib/osduo-frappe/acme
-    cat > /etc/nginx/conf.d/00-osduo-log-format.conf <<'NGINX'
-log_format main '$remote_addr [$time_local] "$request_method $uri $server_protocol" '
-                '$status $body_bytes_sent';
-NGINX
+    local acme=/var/lib/osduo-frappe/acme
+    install -d -m 0755 -o root -g root "$acme"
+    if [[ $TLS == 2 ]]; then
+        install -d -m 0755 -o root -g root "$acme/.well-known" "$acme/.well-known/acme-challenge"
+        runuser -u www-data -- test -x "$acme/.well-known/acme-challenge" ||
+            die 'Nginx service account cannot traverse the ACME challenge directory.'
+    fi
+    write_nginx_log_config /etc/nginx/conf.d/00-osduo-log-format.conf
     local default=/etc/nginx/sites-enabled/default
     if [[ -L $default && $(readlink -f "$default") == /etc/nginx/sites-available/default ]]; then
         unlink "$default"
@@ -1407,12 +1621,11 @@ provision_https() {
     retry 10 2 api_ping https || die 'Nginx did not serve a trusted HTTPS API response.'
     configure_site "https://$SITE" || die 'Could not set the canonical HTTPS site URL.'
     quiet_bench --site "$SITE" clear-cache
-    install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
-    cat > /etc/letsencrypt/renewal-hooks/deploy/osduo-nginx <<'SH'
+    install -d -m 0755 -o root -g root /etc/letsencrypt/renewal-hooks/deploy
+    root_config 0755 /etc/letsencrypt/renewal-hooks/deploy/osduo-nginx <<'SH'
 #!/bin/sh
 /usr/sbin/nginx -t && /usr/bin/systemctl reload nginx
 SH
-    chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/osduo-nginx
     host_cmd systemctl enable --now certbot.timer
     host_cmd certbot renew --cert-name "$SITE" --dry-run ||
         die 'HTTPS is serving but the renewal dry-run failed. Do not treat provisioning as complete.'
@@ -1473,7 +1686,7 @@ validate_redis() {
 validate_supervisor() {
     local status
     status=$(supervisorctl status) || return 1
-    awk -v expected="$((5 + 2*BACK_WORKERS))" '
+    awk -v expected="$((4 + SCHEDULER_PROCESSES + $(background_processes)))" '
         /^osduo-/ {n++; if ($2!="RUNNING") bad=1}
         END {exit (bad || n!=expected)}
     ' <<< "$status"
@@ -1565,11 +1778,6 @@ validate_services() {
             fail2ban-client status sshd >/dev/null 2>&1 || return 1
     fi
 }
-validate_database() {
-    local version
-    version=$(db_root -e 'SELECT VERSION()') || return 1
-    [[ $version == "$DB_SERIES."* ]]
-}
 cpu_sample() {
     local first second
     first=$(awk 'NR==1 {printf "%.0f %.0f\n", $2+$3+$4+$5+$6+$7+$8+$9, $5+$6}' /proc/stat)
@@ -1588,7 +1796,7 @@ finish_validation() {
     check 'Bench on PATH after a fresh login' host_cmd runuser -l "$APP_USER" -c 'command -v bench && bench --version'
     check 'Application revisions, refs and clean Git remotes' validate_revisions
     check 'Site permissions, MariaDB access and exact installed app list' site_check "${EXPECTED_APPS[@]}"
-    check 'MariaDB socket root access and expected release series' validate_database
+    check 'MariaDB runtime security and configuration' validate_database
     check 'Redis cache version, protection and PING' validate_redis 13000
     check 'Redis queue version, protection and PING' validate_redis 11000
     check 'Supervisor processes running' retry 20 2 validate_supervisor
@@ -1618,6 +1826,7 @@ finish_validation() {
     cpu_sample | tee -a "$LOG"
     say 'MANUAL  Browser login and authenticated realtime; PDF rendering; private attachment access as an authorized user.'
     say 'MANUAL  Reboot persistence, remote SSH/firewall reachability and browser trust from an external client.'
+    worker_summary
     say "Report: $FAILURES failed, $WARNINGS warning(s). Restricted log: $LOG"
     (( FAILURES == 0 )) || die 'One or more acceptance checks failed.'
     say "Installation checks passed. Open $scheme://$SITE; sign in as Administrator."
@@ -1695,9 +1904,11 @@ main() {
         phase 'Read-only public DNS check'
         validate_dns || die 'Set the expected public A record and remove any unreachable AAAA records before provisioning HTTPS.'
     fi
-    phase 'Swap, timezone and Linux application account'
+    phase 'Swap configuration'
     prepare_swap
-    host_cmd timedatectl set-timezone "$TIMEZONE"
+    phase 'Server timezone configuration'
+    configure_timezone
+    phase 'Linux application account configuration'
     make_user
     phase 'Isolated verified Node.js, Yarn, uv and managed Python'
     install_runtimes

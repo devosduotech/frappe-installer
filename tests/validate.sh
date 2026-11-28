@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # No privilege, package installation, real credentials or live installation.
-# Subshells intentionally isolate fixture state; Nginx strings are literal.
-# shellcheck disable=SC2030,SC2031,SC2016
+# Subshells isolate fixture state; Nginx strings are literal; mocks are called indirectly.
+# shellcheck disable=SC2030,SC2031,SC2016,SC2329
 set -Eeuo pipefail
 umask 077
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -16,6 +16,14 @@ pass() { printf 'PASS: %s\n' "$*"; }
 expect() { if ! "$@"; then fail "Expectation failed: ${FUNCNAME[1]} line ${BASH_LINENO[0]}"; fi; }
 reject() { if "$@"; then fail "Unexpected success: ${FUNCNAME[1]} line ${BASH_LINENO[0]}"; fi; }
 has() { grep -Fq -- "$2" "$1"; }
+# Check the ownership requested by real writers. Non-root test runs cannot chown
+# to root, so leave the fixture owned by the caller after checking the arguments.
+mock_root_owner() {
+    local requested=${*: -2:1}
+    [[ $requested == 0:0 || $requested == root:root ]] || return 1
+    printf '%s\n' "$requested" >> "$WORK/ownership"
+    if (( EUID == 0 )); then command chown "$@"; fi
+}
 
 bash -n "$INSTALLER"
 bash -n "$ROOT/tests/validate.sh"
@@ -132,6 +140,10 @@ n
 IN
 has "$WORK/plan" 'frappe @ version-15 [site]'
 has "$WORK/plan" 'developer mode: 1'
+has "$WORK/prompts" 'Background workers per group [1]:'
+has "$WORK/plan" 'scheduled jobs, emails, reports, imports'
+has "$WORK/plan" 'total background worker processes: 2; scheduler processes: 1'
+has "$WORK/plan" 'within 5% below target'
 reject has "$WORK/plan" 'erpnext @'
 reject has "$WORK/prompts" 'password'
 
@@ -210,9 +222,244 @@ then fail 'Duplicate repository accepted'; fi
 has "$WORK/plan" 'Duplicate repository'
 reject bash "$INSTALLER" --plan --target 22.04 >/dev/null
 reject bash "$INSTALLER" --target 24.04 >/dev/null
-expect test "$(bash "$INSTALLER" --version)" = 1.0.0
+expect test "$(bash "$INSTALLER" --version)" = 1.0.0-rc.2
 expect test "$(find "$WORK/alone" -mindepth 1 | wc -l)" -eq 1
 pass 'Standalone, ERPNext/HRMS, Business Connect and multiple custom plan paths; no installer side effects'
+
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    install_state=not-installed fixture_candidate=1:8.2.2+ds-0ubuntu1.18
+    apt-cache() {
+        [[ $1 == policy && $2 == qemu-guest-agent ]] || return 1
+        printf '  Installed: (none)\n  Candidate: %s\n' "$fixture_candidate"
+        awk 'BEGIN {for (i=0; i<10000; i++) print "    repository metadata"}'
+    }
+    dpkg-query() { printf '%s' "$install_state"; }
+    apt_do() { printf 'apt %s\n' "$*" >> "$WORK/qemu.calls"; }
+    expect test "$(apt_candidate qemu-guest-agent)" = "$fixture_candidate"
+    reject package_installed qemu-guest-agent
+    install_qemu_agent kvm
+    has "$WORK/qemu.calls" 'apt -s'
+    has "$WORK/qemu.calls" 'apt -y'
+    fixture_candidate='(none)'
+    reject apt_candidate qemu-guest-agent >/dev/null
+    if (SUITE=noble LOG=$WORK/missing-apt.log; apt_check qemu-guest-agent) > "$WORK/apt-unavailable"; then
+        fail 'Mandatory missing APT candidate accepted'
+    fi
+    has "$WORK/apt-unavailable" 'No APT candidate for qemu-guest-agent'
+    : > "$WORK/qemu.calls"
+    install_qemu_agent qemu > "$WORK/qemu.out"
+    has "$WORK/qemu.out" 'package is unavailable'
+    expect test ! -s "$WORK/qemu.calls"
+    install_qemu_agent none
+    expect test ! -s "$WORK/qemu.calls"
+    # Simulate a complete policy/service sequence. /dev/null is a character
+    # device fixture; no interaction with real VirtIO hardware or systemd.
+    QEMU_CHANNEL=$WORK/no-channel LOG=$WORK/agent.log
+    unit_state=loaded
+    systemctl() {
+        case $1 in
+            show) printf '%s\n' "$unit_state";;
+            is-active) [[ -e $WORK/qemu.active ]];;
+            start) printf 'start %s\n' "$2" >> "$WORK/qemu.calls"
+                [[ ${START_FAIL:-n} == n ]] || return 1
+                touch "$WORK/qemu.active";;
+            *) fail "Unexpected guest agent operation: $1";;
+        esac
+    }
+    start_qemu_agent kvm > "$WORK/qemu.out"
+    has "$WORK/qemu.out" 'package is not installed'
+    install_state=unpacked
+    reject package_installed qemu-guest-agent
+    install_state=installed
+    start_qemu_agent kvm > "$WORK/qemu.out"
+    has "$WORK/qemu.out" 'channel absent'
+    QEMU_CHANNEL=/dev/null unit_state=not-found
+    start_qemu_agent kvm > "$WORK/qemu.out"
+    has "$WORK/qemu.out" 'unit is missing; no startup attempted'
+    expect test ! -s "$WORK/qemu.calls"
+    unit_state=loaded START_FAIL=y
+    start_qemu_agent kvm > "$WORK/qemu.out"
+    has "$WORK/qemu.out" 'not active after startup'
+    START_FAIL=n
+    start_qemu_agent qemu > "$WORK/qemu.out"
+    has "$WORK/qemu.out" 'service is active'
+    : > "$WORK/qemu.calls"
+    start_qemu_agent qemu
+    expect test ! -s "$WORK/qemu.calls"
+)
+pass 'Exact APT Candidate and installed status; guarded and non-fatal QEMU package/service activation'
+
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    DB_CONFIG=$WORK/mariadb.cnf DB_SERIES=10.11
+    chown() { mock_root_owner "$@"; }
+    python3 - "$WORK/db.sock" <<'PY'
+import socket, sys
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.bind(sys.argv[1])
+PY
+    db_root() {
+        local label good bad
+        case $2 in
+            'SELECT VERSION()') label=version good=10.11.14-MariaDB-0ubuntu0.24.04.1 bad=11.8.6-MariaDB;;
+            'SELECT @@bind_address') label=bind good=127.0.0.1 bad=0.0.0.0;;
+            'SELECT @@port') label=port good=3306 bad=3307;;
+            'SELECT @@character_set_server') label=charset good=utf8mb4 bad=latin1;;
+            'SELECT @@collation_server') label=collation good=utf8mb4_unicode_ci bad=utf8mb4_general_ci;;
+            'SELECT IF(@@local_infile,'*) label=infile good=OFF bad=ON;;
+            'SELECT @@socket') label=socket good=$WORK/db.sock bad=$WORK/missing.sock;;
+            'SELECT CONCAT(CURRENT_USER()'*) label=auth good='root@localhost / OS user root' bad='root@localhost / OS user <none>';;
+            'SELECT COUNT(*) FROM information_schema.schemata'*) label=count good=0 bad=1;;
+            *) return 1;;
+        esac
+        if [[ ${DB_FAULT:-} == no-connection ]]; then return 1; fi
+        if [[ ${DB_FAULT:-} == "$label" ]]; then printf '%s\n' "$bad"; else printf '%s\n' "$good"; fi
+    }
+    runuser() {
+        [[ $* == "-u mysql -- test -r $DB_CONFIG" && $(stat -c %a "$DB_CONFIG") == 644 &&
+            ${READ_DENIED:-n} == n ]] || return 1
+        printf 'mysql reads\n' >> "$WORK/db.calls"
+    }
+    host_cmd() { printf '%s\n' "$*" >> "$WORK/db.calls"; }
+    configure_database > "$WORK/db.out"
+    expect test "$(stat -c %a "$DB_CONFIG")" = 644
+    if (( EUID == 0 )); then expect test "$(stat -c %u:%g "$DB_CONFIG")" = 0:0; fi
+    has "$WORK/ownership" '0:0'
+    expect test "$(cat "$WORK/db.calls")" = $'mysql reads\nsystemctl enable mariadb supervisor\nsystemctl restart mariadb supervisor'
+    has "$DB_CONFIG" 'collation-server = utf8mb4_unicode_ci'
+    has "$DB_CONFIG" 'local_infile = 0'
+    has "$WORK/db.out" 'root Unix socket authentication: root@localhost / OS user root'
+    expect test "$DB_SOCKET" = "$WORK/db.sock"
+    while IFS='|' read -r fault label expected actual; do
+        DB_FAULT=$fault
+        reject validate_database before-site > "$WORK/db.out"
+        has "$WORK/db.out" "MariaDB $label: expected $expected; actual $actual"
+    done <<EOF
+version|version series|10.11|11.8.6-MariaDB
+bind|bind address|127.0.0.1|0.0.0.0
+port|port|3306|3307
+charset|character set|utf8mb4|latin1
+collation|collation|utf8mb4_unicode_ci|utf8mb4_general_ci
+infile|local_infile|OFF|ON
+socket|Unix socket|an absolute path to an available Unix socket|$WORK/missing.sock
+auth|root Unix socket authentication|root@localhost / OS user root|root@localhost / OS user <none>
+count|non-system database count|0|1
+no-connection|version series|10.11|unavailable
+EOF
+    DB_FAULT=count
+    expect validate_database >/dev/null # The live site legitimately owns a database.
+    : > "$WORK/db.calls"
+    if (READ_DENIED=y; configure_database) > "$WORK/db.out"; then fail 'Unreadable MariaDB config accepted'; fi
+    has "$WORK/db.out" 'Service account mysql cannot read'
+    expect test ! -s "$WORK/db.calls"
+    if (DB_FAULT=collation; configure_database) > "$WORK/db.out"; then fail 'Wrong MariaDB collation accepted'; fi
+    has "$WORK/db.out" 'No site was created'
+)
+pass 'MariaDB config ownership, mysql readability before restart and mandatory parameter diagnostics'
+
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    SWAP_FILE=$WORK/supplement SWAP_FSTAB=$WORK/fstab SWAP_SYSCTL=$WORK/sysctl.conf
+    chown() { mock_root_owner "$@"; }
+    SWAP_GIB=4 swap_kib=$((3914*1024)) file_system=ext4 disk_free=20000000
+    active_swap_kib() { if [[ -f $WORK/mock-active ]]; then cat "$WORK/mock-active"; else printf '%s\n' "$swap_kib"; fi; }
+    findmnt() { printf '%s\n' "$file_system"; }
+    df() { printf 'fixture 1 1 %s 1 /fixture\n' "$disk_free"; }
+    swapon() { [[ -f $WORK/mock-active ]] && printf '%s\n' "$SWAP_FILE"; }
+    host_cmd() {
+        printf '%s\n' "$*" >> "$WORK/swap.calls"
+        case $1 in
+            dd)
+                [[ $(stat -c %a "$SWAP_FILE") == 600 ]] || return 1
+                [[ $* == *"count=$((1096*1024*1024+$(getconf PAGESIZE))) "* ]] || return 1;;
+            mkswap|sysctl) ;;
+            swapon) printf '%s\n' "${POST_SWAPON_KIB:-4194304}" > "$WORK/mock-active";;
+            *) return 1;;
+        esac
+    }
+    printf '/existing-swap none swap sw 0 0\n' > "$SWAP_FSTAB"
+    cp "$SWAP_FSTAB" "$WORK/original-fstab"
+    prepare_swap </dev/null > "$WORK/swap.out"
+    has "$WORK/swap.out" 'PASS  Existing swap accepted: requested 4096 MiB, existing 3914 MiB'
+    reject has "$WORK/swap.out" WARN
+    expect test ! -e "$SWAP_FILE"
+    expect cmp -s "$SWAP_FSTAB" "$WORK/original-fstab"
+    expect swap_acceptable 95 100
+    reject swap_acceptable 94 100
+    SWAP_GIB=0
+    prepare_swap </dev/null > "$WORK/swap.out"
+    has "$WORK/swap.out" 'Swap allocation unchanged (target 0'
+    expect cmp -s "$SWAP_FSTAB" "$WORK/original-fstab"
+    SWAP_GIB=4 swap_kib=$((3000*1024))
+    prepare_swap <<< n > "$WORK/swap.out"
+    has "$WORK/swap.out" 'deficit: 1096 MiB'
+    has "$WORK/swap.out" 'Supplement declined'
+    expect test ! -e "$SWAP_FILE"
+    file_system=xfs
+    prepare_swap </dev/null > "$WORK/swap.out"
+    has "$WORK/swap.out" 'ext4 and at least 12 GiB'
+    file_system=ext4 disk_free=$((12*1024*1024))
+    prepare_swap </dev/null > "$WORK/swap.out"
+    has "$WORK/swap.out" 'ext4 and at least 12 GiB'
+    disk_free=20000000
+    # Existing path, dangling symlink, and an fstab entry are separate guard paths.
+    printf 'keep\n' > "$SWAP_FILE"
+    prepare_swap </dev/null > "$WORK/swap.out"
+    has "$SWAP_FILE" keep
+    rm "$SWAP_FILE"
+    ln -s "$WORK/not-present" "$SWAP_FILE"
+    prepare_swap </dev/null > "$WORK/swap.out"
+    expect test -L "$SWAP_FILE"
+    expect test ! -e "$WORK/not-present"
+    rm "$SWAP_FILE"
+    printf '%s none swap sw 0 0\n' "$SWAP_FILE" >> "$SWAP_FSTAB"
+    prepare_swap </dev/null > "$WORK/swap.out"
+    expect test "$(swap_fstab_entries)" = 1
+    expect test ! -e "$SWAP_FILE"
+    cp "$WORK/original-fstab" "$SWAP_FSTAB"
+    if (POST_SWAPON_KIB=4100000; prepare_swap <<< y) > "$WORK/swap.out"; then fail 'Insufficient activation accepted'; fi
+    has "$WORK/swap.out" 'Supplemental swap verification failed'
+    expect cmp -s "$SWAP_FSTAB" "$WORK/original-fstab"
+    rm "$SWAP_FILE" "$WORK/mock-active"
+    prepare_swap <<< y > "$WORK/swap.out"
+    has "$WORK/swap.out" 'active and persistent: requested 4096 MiB, active 4096 MiB'
+    has "$SWAP_FSTAB" '/existing-swap none swap sw 0 0'
+    expect test "$(stat -c %a "$SWAP_FILE")/$(stat -c %a "$SWAP_SYSCTL")" = 600/644
+    expect test "$(swap_fstab_entries)" = 1
+    prepare_swap </dev/null >/dev/null
+    expect test "$(swap_fstab_entries)" = 1
+)
+pass 'Swap tolerance, zero, approval, filesystem/disk/collision safeguards, activation and persistence'
+
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    APP_USER=site_operator APP_HOME=$WORK/linux-account
+    mkdir -m 0755 "$APP_HOME"
+    chown() { [[ $1:$2 == "$APP_USER:$APP_USER:$APP_HOME" ]]; }
+    host_cmd() { printf '%s\n' "$*" >> "$WORK/account.calls"; }
+    runuser() { cat >/dev/null; }
+    set_login_password() { printf 'password-target=%s\n' "$1"; }
+    make_user > "$WORK/account.out"
+    has "$WORK/account.out" 'Creating Linux application account: site_operator'
+    has "$WORK/account.out" "Set the Linux login password for user 'site_operator'."
+    has "$WORK/account.out" 'not the Frappe Administrator password or MariaDB password'
+    has "$WORK/account.out" 'password-target=site_operator'
+    has "$WORK/account.calls" '-G sudo -- site_operator'
+    expect test "$(stat -c %a "$APP_HOME")" = 700
+    WEB_WORKERS=4
+    for count in 1 2 3 4; do
+        BACK_WORKERS=$count
+        expect test "$(background_processes)" = "$((2*count))"
+        worker_summary > "$WORK/workers.out"
+        has "$WORK/workers.out" "Gunicorn workers: 4; workers per background group: $count; total background worker processes: $((2*count)); scheduler processes: 1"
+    done
+)
+pass 'Selected Linux user password messaging, sudo group and background worker totals'
 
 (
     # shellcheck source=install.sh
@@ -258,6 +505,7 @@ pass 'Non-executable app metadata inspection and branch/tag disambiguation'
     source "$INSTALLER"
     TMP=$WORK/auth
     mkdir -m 0700 "$TMP"
+    chown() { mock_root_owner "$@"; }
     LOG=$WORK/auth.log
     : > "$LOG"
     dummy=github_test_only_a0b1c2d3e4f5g6h7
@@ -362,8 +610,10 @@ pass 'Firewall guard preserves nonstandard and socket-activated SSH and refuses 
     source "$INSTALLER"
     SITE=frappe.example.org TLS=2
     BENCH_DIR=/home/frappe/frappe-bench SITE_DIR=/home/frappe/frappe-bench/sites/frappe.example.org
-    render_nginx http > "$WORK/site-http.conf"
-    render_nginx https > "$WORK/site-https.conf"
+    chown() { mock_root_owner "$@"; }
+    write_nginx_site_config http "$WORK/site-http.conf"
+    write_nginx_site_config https "$WORK/site-https.conf"
+    write_nginx_log_config "$WORK/log-format.conf"
     has "$WORK/site-http.conf" 'deny all;'
     has "$WORK/site-https.conf" 'return 301 https://frappe.example.org$request_uri;'
     has "$WORK/site-https.conf" 'location ^~ /protected/private/files/'
@@ -371,7 +621,34 @@ pass 'Firewall guard preserves nonstandard and socket-activated SSH and refuses 
     has "$WORK/site-https.conf" 'proxy_set_header X-Forwarded-For $remote_addr;'
     has "$WORK/site-https.conf" 'proxy_set_header X-Frappe-Socket-Secret "";'
     reject has "$WORK/site-https.conf" '$proxy_add_x_forwarded_for'
+
+    APP_USER=frappe APP_HOME=$WORK/config-home BENCH_DIR=$WORK/config-home/frappe-bench APP_PATH=/usr/bin:/bin
+    WEB_WORKERS=2 BACK_WORKERS=3
+    mkdir -p "$BENCH_DIR/config"
+    app_at() { (cd -- "$1"; shift; "$@"); }
+    write_app_supervisor_config "$WORK/app-supervisor.conf"
+    write_redis_supervisor_config "$WORK/redis-supervisor.conf"
+    write_realtime_launcher "$WORK/socketio.py"
+    for file in site-http.conf site-https.conf log-format.conf socketio.py; do
+        expect test "$(stat -c %a "$WORK/$file")" = 644
+    done
+    for file in redis-supervisor.conf app-supervisor.conf; do
+        expect test "$(stat -c %a "$WORK/$file")" = 640
+    done
+    for redis in cache queue; do
+        expect test "$(stat -c %a "$BENCH_DIR/config/redis-$redis.conf")" = 600
+        expect test "$(stat -c %a "$BENCH_DIR/config/redis-$redis")" = 700
+    done
+    expect test "$(grep -c '^numprocs=3$' "$WORK/app-supervisor.conf")" = 2
+    has "$BENCH_DIR/config/redis-cache.conf" 'bind 127.0.0.1'
+    ln -s "$WORK/app-supervisor.conf" "$WORK/config-link"
+    if (root_config 0644 "$WORK/config-link" <<< 'should not replace target') >/dev/null; then
+        fail 'Config writer followed or replaced a symlink'
+    fi
+    expect test "$(stat -c %a "$WORK/app-supervisor.conf")" = 640
+    reject has "$WORK/app-supervisor.conf" 'should not replace target'
 )
+pass 'Generated Nginx, Supervisor, realtime and Redis modes under umask 077; unsafe config symlink rejected'
 if [[ -n ${NGINX_TEST_BIN:-} ]]; then
     openssl req -newkey rsa:2048 -nodes -x509 -days 1 -subj /CN=frappe.example.org \
         -keyout "$WORK/privkey.pem" -out "$WORK/fullchain.pem" >/dev/null 2>&1
@@ -386,13 +663,13 @@ lock_file $WORK/nginx.lock;
 error_log $WORK/nginx-error.log;
 events {}
 http {
-    log_format main '\$remote_addr';
     access_log off;
     client_body_temp_path $WORK/body;
     proxy_temp_path $WORK/proxy;
     fastcgi_temp_path $WORK/fastcgi;
     scgi_temp_path $WORK/scgi;
     uwsgi_temp_path $WORK/uwsgi;
+    include $WORK/log-format.conf;
     include $WORK/site-$mode.conf;
 }
 CONF
