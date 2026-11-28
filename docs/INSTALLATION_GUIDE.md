@@ -1,12 +1,13 @@
 # Installation guide
 
-These instructions cover the `1.0.0-rc.6` review candidate. Confirm `./install.sh --version` before starting a VM acceptance run.
+`1.0.0-rc.7` is the recommended installer for development and testing servers, subject to pending live VM acceptance. Confirm `./install.sh --version` before starting the T02 acceptance run.
 
 ## Prepare a clean VM
 
 - Ubuntu Server **24.04 or 26.04 LTS, amd64**, Minimal or Full, booted with systemd. These are target configurations; see [test status](TEST_RESULTS.md).
 - Start with at least **2 vCPU, 4 GiB allocated RAM and 20 GiB of free disk**. Use more for several apps, data growth or busy production workloads. Preflight requires **3072 MiB (3 GiB) OS-visible RAM**, 12 GiB free on `/` and 8 GiB free on each filesystem containing `/home` and `/var`. Swap does not count toward the RAM minimum; any supplemental swap allocation also preserves 12 GiB free on `/`. A reported crash kernel reservation is informational; the installer does not change kdump or boot settings.
 - Provide trusted, up-to-date Ubuntu repositories including `universe`. Allow HTTPS downloads from upstream registries and GitHub. If using SSH, keep a second session and hypervisor console available; record the actual SSH listening port. If you need other inbound administrative services, review and activate their firewall policy from the console before using installer-managed UFW.
+- The common APT dependencies include `nano` for administration on both Full and Minimal images. The installer does not set a default editor. Ubuntu's `nano` package registers itself with the system editor alternatives and may become the default if the editor is in automatic mode.
 - Take a VM snapshot. Do not use a host with an existing Bench, web/database stack, conflicting listeners or a customized package service policy. This installer does not import data or resume a partial run.
 - Choose an FQDN resolvable both by clients and by the application server. Native PDF validation needs a working connection from the server to its own canonical HTTP(S) endpoint. For public Let's Encrypt, configure one public A record for the prompted IPv4, forward inbound TCP 80 and 443 to the VM if using NAT, and allow public DNS lookups to `1.1.1.1` and `8.8.8.8`. Publish AAAA only for reachable global IPv6 addresses assigned to the VM. Avoid proxying the name through a CDN for this workflow. Check your CAA records if applicable. The installer does not edit DNS.
 - Review all application repositories. Build steps and hooks execute third-party code as the Bench user, which can access site data.

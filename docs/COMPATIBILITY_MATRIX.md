@@ -1,6 +1,6 @@
 # Compatibility matrix
 
-These are the installer's target selections, not a blanket VM acceptance claim. [T01 Attempt 5](TEST_RESULTS.md#attempt-5--closed--passed) passed on Ubuntu 24.04 Minimal amd64 with Frappe v15, ERPNext, HRMS and India Compliance in an HTTP-only development/testing deployment. See the [VM acceptance matrix](TEST_RESULTS.md#ubuntu-vm-acceptance-matrix) for the other configurations. Candidate package checks use signed APT metadata and a dependency simulation before installation. Repository and application versions can change after this snapshot.
+These are the installer's target selections, not a blanket VM acceptance claim. [T01 Attempt 5](TEST_RESULTS.md#attempt-5--closed--passed) passed on RC.5 with Ubuntu 24.04 Minimal amd64, Frappe v15, ERPNext, HRMS and India Compliance. [T04 Attempt 2](TEST_RESULTS.md#attempt-2--closed--passed) passed on RC.6 with Ubuntu 26.04.1 Minimal amd64, Frappe v16, CRM and Business Connect. Both used HTTP-only development/testing deployments. See the [VM acceptance matrix](TEST_RESULTS.md#ubuntu-vm-acceptance-matrix) for other configurations. Candidate package checks use signed APT metadata and a dependency simulation before installation. Repository and application versions can change after this snapshot.
 
 | Ubuntu Server (amd64, Minimal/Full) | Frappe | Python | Node.js | MariaDB | Redis | PDF |
 |---|---|---|---|---|---|---|
@@ -9,7 +9,7 @@ These are the installer's target selections, not a blanket VM acceptance claim. 
 | 26.04 (`resolute`) | v15 | uv 3.12 | 22 | Ubuntu 11.8 | Ubuntu 8 | Patched Qt wkhtmltopdf |
 | 26.04 (`resolute`) | v16 | uv 3.14 | 24 | Ubuntu 11.8 | Ubuntu 8 | Chromium via Google Chrome Stable |
 
-Yarn Classic 1.22.22, uv 0.13.10, Bench 5.31.1, Supervisor and Nginx are common to all targets. Node selects the latest patch within the chosen major and verifies upstream SHA-256. Yarn, uv and the patched Qt package have pinned archive hashes. uv checks the managed Python distribution against its build metadata; Ubuntu's system Python is not replaced.
+Yarn Classic 1.22.22, uv 0.13.10, Bench 5.31.1, Supervisor and Nginx are common to all targets. RC.7 also installs the distribution's `nano` package on all targets. Node selects the latest patch within the chosen major and verifies upstream SHA-256. Yarn, uv and the patched Qt package have pinned archive hashes. uv checks the managed Python distribution against its build metadata; Ubuntu's system Python is not replaced.
 
 Chrome Stable 158 blocked Frappe's v16 HTTP print navigation before Frappe could intercept it. For an explicitly selected HTTP-only v16 site, the installer writes a root-managed Chrome `HttpAllowlist` for **only that exact hostname**. This does not bypass certificate validation or weaken other origins. Native HTTPS does not need the policy. Do not copy it to the HTTPS Ansible deployment without reproducing the need.
 

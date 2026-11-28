@@ -265,7 +265,7 @@ reject has "$WORK/plan" 'fixture-password'
 row "$WORK/plan" 'Custom app: replacement_app' main
 reject bash "$INSTALLER" --plan --target 22.04 >/dev/null
 reject bash "$INSTALLER" --target 24.04 >/dev/null
-expect test "$(bash "$INSTALLER" --version)" = 1.0.0-rc.6
+expect test "$(bash "$INSTALLER" --version)" = 1.0.0-rc.7
 expect test "$(find "$WORK/alone" -mindepth 1 | wc -l)" -eq 1
 pass 'Standalone, ERPNext/HRMS, Business Connect and multiple custom plan paths; no installer side effects'
 
@@ -300,7 +300,7 @@ for group in Platform 'Site configuration' Applications 'Runtime components' 'Re
     grep -Fxq -- "$group" "$WORK/plan"
 done
 has "$WORK/plan" ' OSDuo Frappe Installer'
-has "$WORK/plan" 'Version 1.0.0-rc.6 | '
+has "$WORK/plan" 'Version 1.0.0-rc.7 | '
 has "$WORK/plan" '  4. OSDuo Business Connect (v16 only)'
 has "$WORK/plan" '  5. Custom application selection'
 has "$WORK/prompts" 'Invalid selection. Business Connect requires Frappe v16.'
@@ -461,6 +461,62 @@ pass 'Actual execution stage order, HTTP/HTTPS branches and early failure report
     [[ $result == *'filesystem containing /var: detected unavailable; minimum 8 GiB'* ]]
 )
 pass 'Resource preflight: T01/T04, exact boundaries, all failures, swap guidance and crash reservation handling'
+
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    TMP=$WORK
+    LOG=$WORK/nano-apt.log
+    calls=$WORK/nano-apt.calls
+    apt_candidate() {
+        [[ $1 != nano ]] || printf 'nano candidate\n' >> "$calls"
+        printf '1.0\n'
+    }
+    apt_do() {
+        case " $* " in
+            *' install '*' nano '*) printf '%s\n' "$1 nano" >> "$calls" ;;
+        esac
+        if [[ $1 == -y ]]; then wkhtmltox_status=installed; fi
+    }
+    package_status() {
+        case $1 in
+            nano) printf 'nano status\n' >> "$calls"; printf '%s\n' "$nano_status" ;;
+            wkhtmltox) printf '%s\n' "$wkhtmltox_status" ;;
+            *) printf 'installed\n' ;;
+        esac
+    }
+    install() { :; }
+    repo_key() { :; }
+    root_config() { :; }
+    fetch_https() { :; }
+    candidate_series() { :; }
+    verify_pdf_package() { :; }
+    systemd-detect-virt() { printf 'none\n'; }
+    block_package_services() { :; }
+    remove_package_policy() { :; }
+    install_qemu_agent() { :; }
+    host_cmd() { :; }
+
+    nano_status=installed
+    for target in 24.04 26.04; do
+        for VERSION in 15 16; do
+            set_versions "$VERSION" "$target"
+            for wkhtmltox_status in not-installed installed; do
+                # Cover both wkhtmltox paths on v15; optional flags on/off.
+                TLS=1 FIREWALL=n BAN=n
+                if [[ $wkhtmltox_status == installed ]]; then TLS=2 FIREWALL=y BAN=y; fi
+                : > "$calls"
+                package_setup > /dev/null
+                expect test "$(cat "$calls")" = $'nano candidate\n-s nano\n-y nano\nnano status'
+            done
+        done
+    done
+    if (nano_status=not-installed; package_setup) > "$WORK/nano-missing"; then
+        fail 'Package setup accepted a nano package left uninstalled'
+    fi
+    has "$WORK/nano-missing" 'APT did not leave nano in the installed state.'
+)
+pass 'Common APT path checks, simulates, installs and verifies nano on both Ubuntu and Frappe versions'
 
 python3 - "$INSTALLER" "$WORK" <<'PY'
 import errno, os, pathlib, pty, select, shutil, subprocess, sys, termios, time

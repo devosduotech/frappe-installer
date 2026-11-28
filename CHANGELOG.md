@@ -1,10 +1,15 @@
 # Changelog
 
-## v1.0.0-rc.6 — T04 Attempt 2 pending
+## v1.0.0-rc.7 — RC-054 development-validated; live VM acceptance pending
+
+- Include `nano` in the common APT dependencies on both supported Ubuntu releases, with no extra installation stage, prompt or installer-managed editor selection.
+- Recommended for development and testing provisioning, subject to live VM acceptance. RC.7 is the baseline for T02.
+
+## v1.0.0-rc.6 — T04 Attempt 2 CLOSED — PASSED
 
 - RC-050: Show GitHub repository URLs during interactive entry, but omit them from summaries and installer logs. Keep PATs and passwords hidden; continue rejecting malformed, credential-bearing and duplicate repository URLs.
 - RC-051–RC-053: Report independent CPU, OS-visible RAM, root, `/home` and `/var` resource checks. Require 3072 MiB of OS-visible RAM and recommend at least 4 GiB allocated, with swap guidance and read-only crash kernel diagnostics. No changes to worker defaults, kdump or kernel settings.
-- The T04 Attempt 1 resource fixture passes the corrected checks. T04 VM acceptance is still pending; T01 acceptance remains specific to RC.5.
+- T04 Attempt 2 passed all 14 stages on Ubuntu 26.04.1 Minimal with Frappe v16, CRM and Business Connect. The [acceptance record](docs/TEST_RESULTS.md#attempt-2--closed--passed) applies to the published RC.6 installer; T01 remains accepted on RC.5 only.
 
 ## v1.0.0-rc.5 — T01 CLOSED — PASSED
 

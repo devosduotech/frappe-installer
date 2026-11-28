@@ -40,13 +40,47 @@ The blocker was a false assumption that `@@external_user` must be `root`. A conf
 
 **Scope:** This closes T01 for the configuration above, not all RC.5 deployments. Production capacity, live private repository authentication, public HTTPS, live reverse-proxy and firewall acceptance, and fresh-server disaster recovery remain unverified. The [upstream Bench restore credential limitation](DATABASE_RESTORATION.md#4-restore-sql-and-optional-file-archives) still applies. `bench update` was not independently tested.
 
-**Separate pending case — T02:** Ubuntu 24.04 Minimal amd64, Frappe v16 with OSDuo Business Connect and Frappe CRM; originally planned against unchanged `v1.0.0-rc.5` source (`12e8844`). No result is recorded here.
+**Final-release T01 regression:** Pending. This acceptance applies to RC.5 only.
 
 ## T04 — Ubuntu 26.04.1 LTS, Frappe v16, Business Connect
 
-**Attempt 1 (`v1.0.0-rc.5`): Failed at Stage 01, host preflight.** No installation or system configuration changes occurred. The VM had 4 cores, 4096 MiB allocated RAM, 3479528 KiB OS-visible RAM, 4003836 KiB active swap and 50478 MiB free on `/`. `kdump-tools` was enabled and active, with 536870912 bytes (512 MiB) reserved for the crash kernel. RC.5 compared `MemTotal` to a 3600000 KiB floor, which the nominal 4 GiB VM did not meet. The combined message did not identify RAM as the failed condition.
+**Attempt 1 (`v1.0.0-rc.5`): CLOSED — FAILED at Stage 01, host preflight.** No installation or system configuration changes occurred. The VM had 4 cores, 4096 MiB allocated RAM, 3479528 KiB OS-visible RAM, 4003836 KiB active swap and 50478 MiB free on `/`. `kdump-tools` was enabled and active, with 536870912 bytes (512 MiB) reserved for the crash kernel. RC.5 compared `MemTotal` to a 3600000 KiB floor, which the nominal 4 GiB VM did not meet. The combined message did not identify RAM as the failed condition.
 
-**Attempt 2 (`v1.0.0-rc.6`): Pending.** Start from a clean VM with the same allocations and leave kdump enabled. Verify all five Stage 01 resource results, the 512 MiB reservation report, visible repository URL entry, hidden PAT and no repository URL in summaries or installer logs. Then verify the full Business Connect and CRM deployment, including HTTPS or firewall behavior only if selected. A passing resource fixture is not a VM acceptance result.
+### Attempt 2 — CLOSED — PASSED
+
+| Field | Accepted configuration or result |
+|---|---|
+| Date | 28 November 2026 |
+| Installer | `v1.0.0-rc.6`, commit `815ec5c371b44263bed016cd1016bf996bb7b95c` (published tag target) |
+| VM | Ubuntu 26.04.1 LTS Minimal amd64, 4 vCPU, 60 GB virtual storage |
+| Profile and access | OSDuo Business Connect with Frappe CRM; public GitHub repository access |
+| Deployment | Development / Testing, HTTP; UFW and Fail2ban intentionally not configured |
+| Automated installation | All 14 stages passed; zero failed checks; one warning: UFW not configured |
+| Acceptance counts | Initial browser 11/11; post-reboot browser 8/8; overall milestones 12/12 |
+| Runtime | Python 3.14.10, Node.js 24.22.3, Ubuntu MariaDB 11.8.6, Redis 8.0.5, Yarn 1.22.22, uv 0.13.10, Bench CLI 5.31.1, Google Chrome 158.0.8127.88 for PDFs |
+
+| Application | Version | Branch | Revision |
+|---|---|---|---|
+| Frappe | 16.61.0 | `version-16` | `8b19f8c8e334` |
+| Frappe CRM | 1.92.0 | `main` | `638bf3db23e7` |
+| OSDuo Business Connect | 1.4.13 | `main` | `69bb8758ab9e` |
+
+**Resources:** 4096 MiB allocated RAM, 3479528 KiB OS-visible RAM (approximately 3398 MiB), and approximately 3909 MiB existing swap retained with swappiness 10. The 512 MiB crash kernel reservation was reported and retained; kdump was unchanged. The revised threshold accommodated this VM through installation, asset compilation and basic application use. It does not establish production capacity or live installation at exactly 3072 MiB. The allocation was two Gunicorn workers, one background worker per group (two total), and one scheduler process. Bench used approximately 4.1 GiB and root filesystem utilization after installation was approximately 17 GiB. After reboot, RAM utilization was 896 MiB, with approximately 2.4 GiB available and no swap in use.
+
+**Functional acceptance:**
+
+- RC-050–RC-053 verified: visible repository URL entry with hidden credentials, independent CPU/RAM/filesystem results, the revised OS-visible RAM floor, and crash kernel reservation reporting. Public repository access did not exercise live private PAT authentication.
+- Administrator login, Frappe Desk, CRM and Business Connect passed. A business card profile was created and its public digital card displayed. Native Frappe PDF preview and download, public/private attachments and authenticated realtime notifications passed.
+- `bench restart` and `bench restart --web` selected the expected Supervisor process groups; neither restarted Redis. Jobs on both the short and long queues completed.
+- After reboot, all seven Supervisor processes started automatically, both background workers were online, and Bench was available on a fresh login. The canonical URL and HTTP API response were correct, backend TCP listeners stayed on loopback, and the Socket.IO Unix socket was available. The temporary restore database account was absent. Application, PDF and realtime browser checks passed again.
+
+**Backup and restore:** Standard Bench backup with files produced a roughly 389 KiB database archive, 495-byte site configuration backup, roughly 1.3 MiB public archive and 10 KiB private archive. Database archive integrity passed. The backup directory was owner-only (`0700`); Nginx could not read the site configuration backup. Test attachments had intentionally been deleted before backup: the public archive held generated website theme files and the private archive held only the directory. This was not a backup defect. The tester confirmed same-site restoration; full restore command output and restoration of non-empty attachment archives were not independently supplied for T04. The [upstream Bench restore credential limitation](DATABASE_RESTORATION.md#4-restore-sql-and-optional-file-archives) remains.
+
+**Unverified:** Live private GitHub PAT authentication, scheduler-triggered jobs, `bench update`, fresh-server disaster recovery, production/concurrent-user capacity, public HTTPS/ACME, installer-managed firewall, live installation at the exact RAM floor, and restoration of non-empty attachment archives in T04. Frappe Flow execution and persistence were not established: its socket was observed before reboot but not in the immediate post-reboot listener output.
+
+**Next planned deployment — T02:** Use `v1.0.0-rc.7` on Ubuntu 24.04 Minimal amd64 with Frappe v16, ERPNext and HRMS in a development environment. Verify `nano` is available after installation. No T02 result is recorded yet.
+
+**Environment lifecycle:** The T01 and T04 acceptance VMs were reported decommissioned. Deletion has not been confirmed. Their historical acceptance results still stand.
 
 | Defect | RC.6 correction and development evidence |
 |---|---|
@@ -55,7 +89,11 @@ The blocker was a false assumption that `@@external_user` must be `root`. A conf
 | RC-052 | Require 3072 MiB OS-visible RAM; recommend 4 GiB allocated. The resource fixtures for T01 and the reported T04 values pass; 3072 MiB passes and one KiB below fails. The fixture models `/home` and `/var` on the root filesystem. Swap advice accounts for active swap and the selected target without adding swap to physical RAM. Worker defaults are unchanged. |
 | RC-053 | Read the crash kernel reservation without changing it. Fixtures verify 512 MiB and graceful handling of missing, zero, unreadable and invalid values. |
 
-**RC.6 development checks:** Full regression, Bash syntax, ShellCheck, embedded Python, extracted upstream-source checks and generated HTTP/HTTPS Nginx configuration checks passed. Read-only, network-disabled Ubuntu 24.04 and 26.04 containers passed real resource-reader and Business Connect plan smoke tests and correctly rejected the non-systemd install preflight. No package install, live repository authentication, full application integration or VM acceptance was run for RC.6. T01 remains passed on RC.5 only.
+**RC.6 development checks:** Full regression, Bash syntax, ShellCheck, embedded Python, extracted upstream-source checks and generated HTTP/HTTPS Nginx configuration checks passed. Read-only, network-disabled Ubuntu 24.04 and 26.04 containers passed real resource-reader and Business Connect plan smoke tests and correctly rejected the non-systemd install preflight. Those container runs did not install packages or applications; the T04 VM results are listed separately above. T01 remains passed on RC.5 only.
+
+**RC-054 (`v1.0.0-rc.7`): Implemented and development-validated — live VM installation verification pending.** `nano` was unavailable during administration of the T04 Minimal VM. This was a low-priority, non-blocking usability enhancement, deferred from RC.6 without affecting its acceptance. RC.7 includes `nano` in the common APT package list; there is no separate installer step, prompt, or default-editor configuration.
+
+**RC.7 development evidence:** The full regression suite passed, including Bash syntax, ShellCheck, embedded Python, resource checks, upstream-source compatibility and generated Nginx configurations. Package setup fixtures verified that `nano` goes through candidate lookup, APT simulation, installation and installed-state verification for both Ubuntu releases and Frappe versions, including both v15 PDF package paths. A fixture also confirmed setup fails if APT leaves `nano` uninstalled. Separate disposable amd64 Ubuntu containers passed real APT candidate lookup, simulation, installation and `/usr/bin/nano --version`: Ubuntu 24.04 installed `7.2-2ubuntu0.2`; Ubuntu 26.04 installed `8.7.1-1ubuntu0.1`. These were package tests, not full installer runs. Ubuntu's package itself registered the editor alternative in auto mode on both fresh containers.
 
 ## Development checks
 
@@ -157,13 +195,13 @@ Use a clean snapshot for each test. Capture image/version, OS updates, installed
 
 | Ubuntu Server (amd64) | Frappe | Profile/smoke focus | Status |
 |---|---|---|---|
-| 24.04 Minimal | v15 | T01 ERPNext + HRMS + India Compliance, 2 vCPU/4 GB and patched Qt | **CLOSED — PASSED** on Attempt 5; Attempts 1–4 failed |
-| 24.04 Minimal | v16 | T02 OSDuo Business Connect + Frappe CRM | Pending |
+| 24.04 Minimal | v15 | T01 ERPNext + HRMS + India Compliance, 2 vCPU/4 GiB and patched Qt | **CLOSED — PASSED** on RC.5 Attempt 5; Attempts 1–4 failed; final-release regression pending |
+| 24.04 Minimal | v16 | T02 ERPNext + HRMS | Next on RC.7 — pending |
 | 24.04 Minimal | v16 | Standalone, upstream MariaDB, Chromium | Pending |
 | 24.04 Full | v15 | ERPNext + HRMS | Pending |
 | 24.04 Full | v16 | ERPNext + HRMS | Pending |
 | 26.04 Minimal | v15 | MariaDB 11.8/Redis 8, patched Qt and 2 vCPU/4 GB | Pending |
-| 26.04.1 LTS | v16 | T04 Business Connect and CRM | RC.5 Attempt 1 failed Stage 01; RC.6 Attempt 2 next |
+| 26.04.1 LTS Minimal | v16 | T04 Business Connect and CRM | Attempt 1 **CLOSED — FAILED** on RC.5; Attempt 2 **CLOSED — PASSED** on RC.6 |
 | 26.04 Full | v15 | Standard + multiple custom apps | Pending |
 | 26.04 Full | v16 | Production with public HTTPS | Pending |
 
@@ -174,13 +212,13 @@ Use a clean snapshot for each test. Capture image/version, OS updates, installed
 | Standalone Frappe | Exact site app list contains only `frappe`; login and create a document | Pending |
 | ERPNext + HRMS | Dependency order; successful migration; create and review a record in each app | Pending |
 | Standard add-ons | Test India Compliance, CRM, Helpdesk + Telephony, and Insights on both versions; verify browser routes/assets | India Compliance passed as part of the T01 v15 stack; broader coverage pending |
-| v16 Business Connect | CRM and supplied Business Connect app start and migrate; ERPNext/HRMS absent | Pending |
+| v16 Business Connect | CRM and supplied Business Connect app start and migrate; ERPNext/HRMS absent | Passed for T04 on RC.6 |
 | Multiple custom apps | Public branch and tag checkouts, dependency order, one Bench-only selection, and a controlled unresolved-dependency rejection | Pending |
 | Private GitHub PAT | Fine-grained and classic credential flow under app user; clean remotes; audit argv/logs/scratch paths and interrupt during clone | Pending |
-| Database restoration | SQL integrity, non-root Bench restore, optional archives, preserved destination DB credentials, encryption and integrations isolation | Same-site database and file restore passed in T01; fresh-server and v16 recovery pending |
-| PDF generation | Frappe v15 patched Qt and v16 Chromium render actual print formats with headers, fonts and an asset | Native and browser PDF passed for T01 v15 over HTTP; v16 and public HTTPS VM checks pending |
-| File and realtime security | Anonymous/authorized private paths, no direct protected access, static asset load, rejected spoofed origin, authenticated browser WebSocket | T01 public/private attachments and authenticated realtime passed; broader scenario coverage pending |
-| Reboot persistence | All enabled units and Supervisor children return; check ping, Redis, workers, scheduler, firewall and swap | T01 HTTP deployment recovered; firewall and scheduler-triggered execution not established |
+| Database restoration | SQL integrity, non-root Bench restore, optional archives, preserved destination DB credentials, encryption and integrations isolation | T01 same-site database and file restore passed; T04 same-site restore tester-confirmed, non-empty attachment restore not established; fresh-server recovery pending |
+| PDF generation | Frappe v15 patched Qt and v16 Chromium render actual print formats with headers, fonts and an asset | Native and browser PDF passed over HTTP in T01 and T04; public HTTPS VM checks pending |
+| File and realtime security | Anonymous/authorized private paths, no direct protected access, static asset load, rejected spoofed origin, authenticated browser WebSocket | T01 and T04 public/private attachments and authenticated realtime passed; broader scenario coverage pending |
+| Reboot persistence | All enabled units and Supervisor children return; check ping, Redis, workers, scheduler, firewall and swap | T01 and T04 HTTP deployments recovered; firewall, scheduler-triggered execution and Frappe Flow persistence not established |
 | Public HTTPS | Real DNS and inbound validation, trusted browser certificate, HTTP redirect, renewal dry-run, canonical URL, and failed-issuance behavior | Pending |
 | Network and failure safety | Nonstandard/socket-activated SSH port, preexisting UFW rules, Fail2ban, no guest-agent channel, insufficient storage, existing DB/port rejection and cleanup on fault | Pending |
 

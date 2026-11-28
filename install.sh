@@ -7,7 +7,7 @@ export LC_ALL=C
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset CDPATH ENV BASH_ENV
 
-RELEASE=1.0.0-rc.6
+RELEASE=1.0.0-rc.7
 MIN_CPU=2
 MIN_RAM_KIB=$((3072*1024))
 RECOMMENDED_RAM_KIB=$((4*1024*1024))
@@ -814,7 +814,7 @@ CONF
     candidate_series "$REDIS_MAJOR" Ubuntu - redis-server redis-tools
     PKGS=(acl bind9-dnsutils build-essential file gzip iproute2 jq libcairo2 libffi-dev libmariadb-dev
           libmariadb-dev-compat libpango-1.0-0 libpangoft2-1.0-0 libssl-dev
-          mariadb-client mariadb-server nginx openssl pkg-config redis-server redis-tools
+          mariadb-client mariadb-server nano nginx openssl pkg-config redis-server redis-tools
           sudo supervisor tar tzdata unzip xz-utils fonts-dejavu fonts-liberation)
     if [[ $PDF == chromium ]]; then
         PKGS+=(google-chrome-stable)
