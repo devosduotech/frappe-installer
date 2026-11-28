@@ -17,7 +17,7 @@ tar -tf public-files.tar
 tar -tf private-files.tar
 ```
 
-Use the actual filenames; omit optional archives if absent. Review the listings for unexpected entries, absolute paths, `..`, symlinks or hardlinks before handing archives to Bench. Verify the source site, app list, backup date and SQL format using a protected location. Use simple absolute paths without spaces or shell metacharacters. If this is an encrypted Frappe backup, verify/decrypt it in protected staging according to your release and use the **backup encryption key**; it may differ from the source site's `encryption_key`. Do not put either key in command arguments or shell history.
+Use mode `0700` on the staging directory and `0600` on each exported file, including the site config backup. Use the actual filenames; omit optional archives if absent. Review the listings for unexpected entries, absolute paths, `..`, symlinks or hardlinks before handing archives to Bench. Verify the source site, app list, backup date and SQL format using a protected location. Use simple absolute paths without spaces or shell metacharacters. If this is an encrypted Frappe backup, verify/decrypt it in protected staging according to your release and use the **backup encryption key**; it may differ from the source site's `encryption_key`. Do not put either key in command arguments or shell history.
 
 ## 2. Isolate the destination
 
@@ -33,7 +33,7 @@ bench --site "$SITE" disable-scheduler
 As an administrator, stop scheduler and workers. Leave MariaDB and both Redis instances running. Keep the restore target inaccessible to public clients and do not start workers with old jobs pending.
 
 ```bash
-sudo supervisorctl stop 'osduo-schedule:*' 'osduo-worker-short:*' 'osduo-worker-long:*'
+sudo supervisorctl stop 'frappe-bench-workers:*'
 sudo supervisorctl status
 ```
 
@@ -64,7 +64,7 @@ unset restore_pwd
 exit
 ```
 
-The installer-generated database name is alphanumeric. For other destination naming schemes, have an administrator correctly quote the schema identifier **and escape schema grant wildcard characters**; do not broaden access to all databases. `RELOAD` covers the v15 privilege flush. If account creation or grants fail, inspect and remove any partially created restore account before proceeding.
+The installer-generated database name is alphanumeric. For other destination naming schemes, have an administrator correctly quote the schema identifier **and escape schema grant wildcard characters**; do not broaden access to all databases. The stock restore can recreate the destination database, regrant the site's privileges (`WITH GRANT OPTION` for that schema only), create or alter the site DB account (`CREATE USER`), and flush privileges (`RELOAD`). The latter two are global powers; keep the account socket-local, short-lived and under the administrator's control. Confirm the specific upstream version and account host scope before granting access, especially with v16's separate `db_user`. If any grant fails, remove the partially created account before proceeding.
 
 ## 4. Restore SQL and optional file archives
 
@@ -79,11 +79,22 @@ bench --site "$SITE" restore /home/frappe/restore-staging/database.sql.gz \
   --with-private-files /home/frappe/restore-staging/private-files.tar
 ```
 
-Omit `--with-public-files` or `--with-private-files` if not needed. Enter the temporary MariaDB password at Bench's hidden prompt; omit `--db-root-password`, `--verbose` and `--force`. Use a dedicated maintenance window: upstream restore tooling can expose the *site* database credential briefly to local process inspection during import. Confirm the expected data and app list independently; do not rely on the command exit code alone.
+Omit `--with-public-files` or `--with-private-files` if not needed. Enter the temporary MariaDB password at Bench's hidden prompt; omit `--db-root-password`, `--verbose` and `--force`. **Upstream limitation:** reviewed restore code can still pass the *site DB* credential to the SQL client in its process arguments. A hidden prompt does not prevent that. Do not use this procedure where no process-argument exposure is permitted; use a separately verified DBA recovery procedure in that case. Keep the maintenance host isolated from untrusted local users and process collectors. Drop the temporary restore credential immediately after Bench returns, regardless of exit status (next step).
 
-## 5. Restore the source site's encryption key only
+## 5. Immediately remove the temporary account, even if restoration fails
 
-Use the source `encryption_key` to decrypt restored password fields. Do **not** copy the original `site_config.json` over the destination: preserve its `db_name`, `db_user`, `db_password`, socket and other destination settings. From Bench, as the app user:
+Use a socket-root session and the exact account from step 3:
+
+```sql
+DROP USER IF EXISTS 'osduorestorereplace'@'localhost';
+SELECT COUNT(*) FROM mysql.user WHERE User='osduorestorereplace' AND Host='localhost';
+```
+
+The count must be `0`. Destroy temporary password material securely. If the restore failed, keep scheduler/workers off and investigate or restore the VM snapshot.
+
+## 6. Restore the source site's encryption key only (cross-server)
+
+Use the source `encryption_key` to decrypt restored password fields. Before a restore, save a `0600` copy of the **destination** site config outside the web tree. After the import, independently compare destination `db_name`, `db_user`, `db_password`, socket and host to that copy without printing any credentials. Do **not** copy the original source `site_config.json` over the destination. From Bench, as the app user:
 
 ```bash
 env/bin/python - "$SITE" <<'PY'
@@ -103,17 +114,6 @@ pathlib.Path(out.name).replace(p)
 PY
 ```
 
-## 6. Remove the temporary account even if restoration fails
-
-Use a socket-root session and the exact account from step 3 (example below):
-
-```sql
-DROP USER IF EXISTS 'osduorestorereplace'@'localhost';
-SELECT COUNT(*) FROM mysql.user WHERE User='osduorestorereplace' AND Host='localhost';
-```
-
-The count must be `0`. Destroy temporary password material securely and keep staging files access restricted. If the restore failed, keep scheduler/workers off and investigate or restore the VM snapshot.
-
 ## 7. Migrate, review and validate
 
 ```bash
@@ -126,10 +126,13 @@ bench --site "$SITE" list-apps
 Restore upload ACLs if files or directories were replaced. Validate data counts, representative documents, login, PDF output and public/private attachments. Restore your desired destination canonical URL and environment-specific settings. Before enabling workers or scheduler, inspect Redis queues and pending email, webhooks, scheduled jobs, integrations, OAuth credentials and service endpoints. Disable or reconfigure outbound actions and only then lift network isolation where appropriate.
 
 ```bash
+sudo supervisorctl start 'frappe-bench-workers:*'
+bench restart
 bench --site "$SITE" enable-scheduler
 bench --site "$SITE" set-maintenance-mode off
-sudo supervisorctl start 'osduo-worker-short:*' 'osduo-worker-long:*' 'osduo-schedule:*'
 bench doctor
 ```
 
 Confirm the restored site returns API `pong`, protected URLs are denied anonymously, scheduler/workers are healthy and an approved test notification behaves as expected. Do not enable real integration traffic on a rehearsal VM.
+
+T01 Attempt 4 verified **same-site** v15 restoration after installation. Fresh-server disaster recovery, a changed database identity, and v16 restoration are not established by that test.

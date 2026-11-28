@@ -259,7 +259,7 @@ has "$WORK/prompts" 'Duplicate repositories are not allowed'
 row "$WORK/plan" 'Custom app: replacement_app' main
 reject bash "$INSTALLER" --plan --target 22.04 >/dev/null
 reject bash "$INSTALLER" --target 24.04 >/dev/null
-expect test "$(bash "$INSTALLER" --version)" = 1.0.0-rc.4
+expect test "$(bash "$INSTALLER" --version)" = 1.0.0-rc.5
 expect test "$(find "$WORK/alone" -mindepth 1 | wc -l)" -eq 1
 pass 'Standalone, ERPNext/HRMS, Business Connect and multiple custom plan paths; no installer side effects'
 
@@ -294,7 +294,7 @@ for group in Platform 'Site configuration' Applications 'Runtime components' 'Re
     grep -Fxq -- "$group" "$WORK/plan"
 done
 has "$WORK/plan" ' OSDuo Frappe Installer'
-has "$WORK/plan" 'Version 1.0.0-rc.4 | '
+has "$WORK/plan" 'Version 1.0.0-rc.5 | '
 has "$WORK/plan" '  4. OSDuo Business Connect (v16 only)'
 has "$WORK/plan" '  5. Custom application selection'
 has "$WORK/prompts" 'Invalid selection. Business Connect requires Frappe v16.'
@@ -327,6 +327,7 @@ pass 'Numbered sections, spaced and vertical choices, human app names, retries a
     configure_timezone() { info "FIXTURE timezone $STEP"; }
     make_user() { info "FIXTURE account $STEP"; }
     install_runtimes() { info "FIXTURE runtimes $STEP"; }
+    validate_pdf_runtime() { info "FIXTURE PDF runtime $STEP"; }
     prepare_app_repos() { info "FIXTURE repos $STEP"; }
     configure_database() {
         if [[ ${BLOCK_DB:-no} == yes ]]; then die 'Fixture rejected database authentication.'; fi
@@ -340,6 +341,7 @@ pass 'Numbered sections, spaced and vertical choices, human app names, retries a
     install_apps() { info "FIXTURE apps $STEP"; }
     configure_permissions() { info "FIXTURE permissions $STEP"; }
     start_application_services() { info "FIXTURE supervisor $STEP"; }
+    enable_supervisor_mode() { info "FIXTURE Supervisor mode $STEP"; }
     direct_ping() { return 0; }
     configure_firewall() { info "FIXTURE firewall $STEP"; }
     start_nginx() { info "FIXTURE nginx $STEP"; }
@@ -351,6 +353,8 @@ pass 'Numbered sections, spaced and vertical choices, human app names, retries a
     expect test "$(grep -E '^\[[0-9]{2}/14\]' "$WORK/stages" | cut -c2-3 | paste -sd,)" = \
         '01,02,03,04,05,06,07,08,09,10,11,12,13,14'
     has "$WORK/stages" 'FIXTURE redis [10/14]'
+    has "$WORK/stages" 'FIXTURE PDF runtime [06/14]'
+    has "$WORK/stages" 'FIXTURE Supervisor mode [12/14]'
     has "$WORK/stages" 'FIXTURE nginx [13/14]'
     has "$WORK/stages" 'SKIP  Public HTTPS was not selected.'
     reject has "$WORK/stages" 'FIXTURE DNS'
@@ -1079,6 +1083,7 @@ pass 'Firewall guard preserves nonstandard and socket-activated SSH and refuses 
     has "$WORK/site-http.conf" 'deny all;'
     has "$WORK/site-https.conf" 'return 301 https://frappe.example.org$request_uri;'
     has "$WORK/site-https.conf" 'location ^~ /protected/private/files/'
+    has "$WORK/site-https.conf" 'location ^~ /backups/ { return 404; }'
     has "$WORK/site-https.conf" 'internal;'
     has "$WORK/site-https.conf" 'proxy_set_header X-Forwarded-For $remote_addr;'
     has "$WORK/site-https.conf" 'proxy_set_header X-Frappe-Socket-Secret "";'
@@ -1102,6 +1107,9 @@ pass 'Firewall guard preserves nonstandard and socket-activated SSH and refuses 
         expect test "$(stat -c %a "$BENCH_DIR/config/redis-$redis")" = 700
     done
     expect test "$(grep -c '^numprocs=3$' "$WORK/app-supervisor.conf")" = 2
+    has "$WORK/app-supervisor.conf" '[group:frappe-bench-web]'
+    has "$WORK/app-supervisor.conf" '[group:frappe-bench-workers]'
+    has "$WORK/redis-supervisor.conf" '[group:frappe-bench-redis]'
     has "$BENCH_DIR/config/redis-cache.conf" 'bind 127.0.0.1'
     ln -s "$WORK/app-supervisor.conf" "$WORK/config-link"
     if (root_config 0644 "$WORK/config-link" <<< 'should not replace target') >/dev/null; then
@@ -1111,6 +1119,54 @@ pass 'Firewall guard preserves nonstandard and socket-activated SSH and refuses 
     reject has "$WORK/app-supervisor.conf" 'should not replace target'
 )
 pass 'Generated Nginx, Supervisor, realtime and Redis modes under umask 077; unsafe config symlink rejected'
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    APP_HOME=$WORK
+    PDF=wkhtmltopdf
+    app_at() {
+        [[ $1 == "$APP_HOME" && $PATH == /usr/sbin:/usr/bin:/sbin:/bin ]] || return 1
+        shift
+        case "$*" in
+            'timeout --kill-after=2s 10s bash -c command -v -- "$1" bash wkhtmltopdf') printf '%s\n' "${FOUND:-/usr/local/bin/wkhtmltopdf}" ;;
+            'timeout --kill-after=2s 15s /usr/local/bin/wkhtmltopdf --version') printf '%s\n' "${VERSION_OUT:-wkhtmltopdf 0.12.6.1 (with patched qt)}" ;;
+            *) return 1 ;;
+        esac
+    }
+    validate_pdf_runtime >/dev/null
+    expect test "$PDF_BINARY" = /usr/local/bin/wkhtmltopdf
+    if FOUND=/usr/bin/wkhtmltopdf validate_pdf_runtime; then fail 'Unapproved PDF path accepted'; fi
+    if VERSION_OUT='wkhtmltopdf 0.12.6' validate_pdf_runtime; then fail 'Unpatched PDF engine accepted'; fi
+)
+pass 'PDF executable validated in application environment without broadening host PATH'
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    retry() { shift 2; "$@"; }
+    validate_supervisor() { printf '%s\n' ready; }
+    install_bench_command() { printf '%s\n' "${*:2}"; }
+    host_cmd() { printf '%s\n' "$*"; }
+    expect test "$(enable_supervisor_mode)" = \
+        $'ready\nset-config -g -p restart_supervisor_on_update True\nsupervisorctl restart frappe-bench-web:* frappe-bench-workers:*'
+)
+pass 'Typed Supervisor flag is set only after process groups are ready'
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    PDF=chromium TLS=2 APP_USER=frappe SITE=frappe.example.org
+    CHROME_HTTP_POLICY=$WORK/chrome/policies/managed/osduo-http-site.json
+    chown() { mock_root_owner "$@"; }
+    install() { command install -d -m 0755 "${@: -1}"; }
+    readable_by() { [[ $1 == frappe && -r $2 ]]; }
+    configure_pdf_browser
+    expect test ! -e "$CHROME_HTTP_POLICY"
+    TLS=1 configure_pdf_browser
+    expect test "$(stat -c %a "$WORK/chrome")" = 755
+    expect test "$(stat -c %a "$CHROME_HTTP_POLICY")" = 644
+    expect jq -e '. == {"HttpAllowlist":["frappe.example.org"]}' "$CHROME_HTTP_POLICY" >/dev/null
+    if (TLS=1 configure_pdf_browser) >/dev/null; then fail 'Existing Chrome policy overwritten'; fi
+)
+pass 'HTTP-only Chromium policy has one exact host, readable ancestors and collision protection'
 if [[ -n ${NGINX_TEST_BIN:-} ]]; then
     openssl req -newkey rsa:2048 -nodes -x509 -days 1 -subj /CN=frappe.example.org \
         -keyout "$WORK/privkey.pem" -out "$WORK/fullchain.pem" >/dev/null 2>&1

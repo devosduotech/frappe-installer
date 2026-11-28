@@ -7,7 +7,7 @@ export LC_ALL=C
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset CDPATH ENV BASH_ENV
 
-RELEASE=1.0.0-rc.4
+RELEASE=1.0.0-rc.5
 UV_VERSION=0.13.10
 UV_SHA=bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
 BENCH_VERSION=5.31.1
@@ -16,6 +16,8 @@ YARN_SHA=a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2
 WK_SHA=4f723b2691ad8638a9df960e0421d346d7315083e3583a334f33362280ddba15
 RUNTIME=/opt/osduo-frappe
 SOCKET_FILE=/var/lib/osduo-frappe/realtime/socketio.sock
+BENCH_NAME=frappe-bench
+CHROME_HTTP_POLICY=/etc/opt/chrome/policies/managed/osduo-http-site.json
 SWAP_FILE=/swapfile-osduo-frappe
 SWAP_FSTAB=/etc/fstab
 SWAP_SYSCTL=/etc/sysctl.d/99-osduo-frappe.conf
@@ -182,6 +184,10 @@ cleanup() {
     trap '' INT TERM HUP
     set +e
     unset ADMIN_PASSWORD GITHUB_PAT DB_ADMIN_PASSWORD SITE_DB_PASSWORD
+    if ! remove_pdf_probe; then
+        say 'FAIL  Could not remove the temporary public PDF stylesheet.'
+        rc=1
+    fi
     if ! drop_db_admin; then
         say "FAIL  Remove temporary MariaDB account '$DB_ADMIN'@'localhost' as socket root."
         rc=1
@@ -511,6 +517,10 @@ summary() {
     label 'Redis' "${INSTALLED_REDIS:-$REDIS_MAJOR}"
     label 'Yarn' "$YARN_VERSION"
     label 'PDF engine' "$PDF"
+    if [[ -n ${PDF_BINARY:-} ]]; then
+        label 'PDF executable' "$PDF_BINARY"
+        label 'PDF version' "$PDF_VERSION"
+    fi
     if [[ $view == final ]]; then
         label 'uv' "$UV_VERSION"
         label 'Bench CLI' "$BENCH_VERSION"
@@ -559,7 +569,7 @@ preflight() {
     [[ -d /run/systemd/system && $(cat /proc/1/comm) == systemd ]] || die 'A booted systemd server is required.'
     [[ $(readlink -f /home) == /home && $(stat -c '%u:%a' /home) =~ ^0:(755|751|711|750|700)$ ]] ||
         die 'Expected a root-owned, non-writable /home directory, not a symlink.'
-    APP_HOME=/home/$APP_USER BENCH_DIR=/home/$APP_USER/frappe-bench
+    APP_HOME=/home/$APP_USER BENCH_DIR=/home/$APP_USER/$BENCH_NAME
     if getent passwd "$APP_USER" >/dev/null || getent group "$APP_USER" >/dev/null; then
         die 'The application user or group already exists.'
     fi
@@ -749,9 +759,12 @@ CONF
     if [[ $PDF == chromium ]]; then
         PKGS+=(google-chrome-stable)
     else
-        wk=wkhtmltox_0.12.6.1-3.jammy_amd64.deb
-        fetch_https "https://github.com/wkhtmltopdf/packaging/releases/download/0.12.6.1-3/$wk" -o "$TMP/$wk"
-        printf '%s  %s\n' "$WK_SHA" "$TMP/$wk" | host_cmd sha256sum -c -
+        wk=''
+        if ! package_installed wkhtmltox; then
+            wk=wkhtmltox_0.12.6.1-3.jammy_amd64.deb
+            fetch_https "https://github.com/wkhtmltopdf/packaging/releases/download/0.12.6.1-3/$wk" -o "$TMP/$wk"
+            printf '%s  %s\n' "$WK_SHA" "$TMP/$wk" | host_cmd sha256sum -c -
+        fi
         PKGS+=(fontconfig xfonts-base xfonts-75dpi)
     fi
     [[ $TLS != 2 ]] || PKGS+=(certbot)
@@ -760,7 +773,7 @@ CONF
     local virt
     virt=$(systemd-detect-virt --vm || :)
     block_package_services
-    if [[ $PDF == wkhtmltopdf ]]; then
+    if [[ $PDF == wkhtmltopdf && -n $wk ]]; then
         # Let APT solve versioned t64 Provides against the current release, not Jammy sources.
         apt_check "${PKGS[@]}"
         apt_do -s --no-remove --no-install-recommends install "${PKGS[@]}" "$TMP/$wk" ||
@@ -770,6 +783,7 @@ CONF
     else
         apt_install "${PKGS[@]}"
     fi
+    verify_pdf_package || die 'The installed PDF executable cannot start; check package dependencies.'
     install_qemu_agent "$virt"
     remove_package_policy
     host_cmd systemctl disable --now redis-server
@@ -1282,6 +1296,9 @@ validate_database() {
         db_parameter 'non-system database count' \
             "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name NOT IN ('mysql','information_schema','performance_schema','sys')" \
             0 || failed=1
+        if [[ $VERSION == 15 && -n $INSTALLED_MARIADB ]]; then
+            warn 'This MariaDB series exceeds the historical 10.8 test threshold reported by Frappe v15.'
+        fi
     fi
     (( failed == 0 ))
 }
@@ -1310,7 +1327,7 @@ init_bench() {
     [[ $(app_at "$BENCH_DIR/apps/frappe" git symbolic-ref --short HEAD) == "version-$VERSION" ]]
     REV[frappe]=$rev
     local chrome=''
-    [[ $PDF != chromium ]] || chrome=/usr/bin/google-chrome-stable
+    [[ $PDF != chromium ]] || chrome=$(pdf_executable)
     app_at "$BENCH_DIR" /usr/bin/python3 - "$SOCKET_FILE" "$WEB_WORKERS" "$BACK_WORKERS" "$SITE" "$chrome" <<'PY'
 import json, pathlib, sys
 socket, web, workers, site, chrome = sys.argv[1:]
@@ -1402,6 +1419,7 @@ CONF
         supervisor_program "redis-$kind" "/usr/bin/redis-server $BENCH_DIR/config/redis-$kind.conf" \
             "$BENCH_DIR" 10 30 1
     done
+    printf '[group:%s-redis]\npriority=10\nprograms=osduo-redis-cache,osduo-redis-queue\n' "$BENCH_NAME"
 }
 
 create_database() {
@@ -1710,18 +1728,20 @@ install_apps() {
 configure_site() {
     local canonical=$1
     diagnostic_cmd 'Apply site configuration' provision_at "$BENCH_DIR/sites" 2m ../env/bin/python - \
-        "$SITE" "$TIMEZONE" "$DEVELOPER" "$canonical" <<'PY'
+        "$SITE" "$TIMEZONE" "$DEVELOPER" "$canonical" "$PDF" <<'PY'
 import sys
 import frappe
 from frappe.installer import update_site_config
 
-site, zone, developer, canonical = sys.argv[1:]
+site, zone, developer, canonical, engine = sys.argv[1:]
 frappe.init(site)
 try:
     for key, value in dict(developer_mode=int(developer), host_name=canonical, pause_scheduler=0).items():
         update_site_config(key, value, validate=False)
     frappe.connect()
     frappe.db.set_single_value("System Settings", "time_zone", zone)
+    if engine == "chromium":
+        frappe.db.set_single_value("Print Settings", "pdf_generator", "chrome")
     frappe.db.commit()
 finally:
     frappe.destroy()
@@ -1775,6 +1795,7 @@ for path in uploads:
     tree(path, defaults=True)
 PY
     app_at "$BENCH_DIR" chmod 0600 sites/common_site_config.json "$SITE_DIR/site_config.json"
+    app_at "$BENCH_DIR" chmod 0700 "$SITE_DIR/private/backups"
     readable_by www-data "$BENCH_DIR/sites$ASSET_PATH"
     if ! protected_file "$SITE_DIR/site_config.json" || ! protected_file "$BENCH_DIR/sites/common_site_config.json"; then
         die 'Site configuration is not protected from Nginx.'
@@ -1811,9 +1832,12 @@ write_app_supervisor_config() {
         supervisor_program schedule "$cli schedule" "$BENCH_DIR" 40 30 "$SCHEDULER_PROCESSES"
         supervisor_program worker-short "$cli worker --queue short,default" "$BENCH_DIR" 40 360 "$BACK_WORKERS"
         supervisor_program worker-long "$cli worker --queue long,default,short" "$BENCH_DIR" 40 1560 "$BACK_WORKERS"
+        printf '[group:%s-web]\npriority=20\nprograms=osduo-web,osduo-socketio\n\n' "$BENCH_NAME"
+        printf '[group:%s-workers]\npriority=40\nprograms=osduo-schedule,osduo-worker-short,osduo-worker-long\n' "$BENCH_NAME"
     } | root_config 0640 "$supervisor_conf"
 }
 start_application_services() {
+    configure_pdf_browser
     install -d -m 0755 -o root -g root /var/lib/osduo-frappe
     install -d -m 2750 -o "$APP_USER" -g www-data /var/lib/osduo-frappe/realtime
     runuser -u www-data -- stat /var/lib/osduo-frappe/realtime/. >/dev/null ||
@@ -1822,20 +1846,12 @@ start_application_services() {
     readable_by "$APP_USER" "$RUNTIME/socketio.py"
     write_app_supervisor_config /etc/supervisor/conf.d/osduo-app.conf
     host_cmd supervisorctl update
-    app_at "$BENCH_DIR" /usr/bin/python3 - <<'PY'
-import json, pathlib
-p = pathlib.Path("sites/common_site_config.json")
-config = json.loads(p.read_text())
-# Available to administrators invoking Bench later, never used by provisioning.
-config["supervisor_restart_cmd"] = (
-    "sudo /usr/bin/supervisorctl restart 'osduo-web:*' 'osduo-socketio:*' "
-    "'osduo-schedule:*' 'osduo-worker-short:*' 'osduo-worker-long:*'"
-)
-tmp = p.with_suffix(".tmp")
-tmp.write_text(json.dumps(config, indent=2) + "\n")
-tmp.chmod(0o600)
-tmp.replace(p)
-PY
+}
+enable_supervisor_mode() {
+    retry 20 2 validate_supervisor || die 'Supervisor application groups were not ready.'
+    install_bench_command 'Set production-style Supervisor mode' \
+        set-config -g -p restart_supervisor_on_update True
+    host_cmd supervisorctl restart "$BENCH_NAME-web:*" "$BENCH_NAME-workers:*"
 }
 find_ssh() {
     local raw socket status
@@ -2051,6 +2067,7 @@ NGINX
         disable_symlinks on from=$SITE_DIR/private/files;
     }
     location /protected/ { return 404; }
+    location ^~ /backups/ { return 404; }
     location /socket.io {
         if (\$osduo_socket_origin = "") { return 403; }
         proxy_http_version 1.1;
@@ -2155,6 +2172,8 @@ provision_https() {
     retry 10 2 api_ping https || die 'Nginx did not serve a trusted HTTPS API response.'
     configure_site "https://$SITE" || die 'Could not set the canonical HTTPS site URL.'
     install_bench_command 'Refresh cache after TLS configuration' --site "$SITE" clear-cache
+    host_cmd supervisorctl restart "$BENCH_NAME-web:*"
+    retry 10 2 api_ping https || die 'HTTPS did not recover after applying the canonical URL.'
     install -d -m 0755 -o root -g root /etc/letsencrypt/renewal-hooks/deploy
     root_config 0755 /etc/letsencrypt/renewal-hooks/deploy/osduo-nginx <<'SH'
 #!/bin/sh
@@ -2222,9 +2241,11 @@ validate_redis() {
 validate_supervisor() {
     local status
     status=$(supervisorctl status) || return 1
-    awk -v expected="$((4 + SCHEDULER_PROCESSES + $(background_processes)))" '
-        /^osduo-/ {n++; if ($2!="RUNNING") bad=1}
-        END {exit (bad || n!=expected)}
+    awk -v name="$BENCH_NAME" -v workers="$((SCHEDULER_PROCESSES + $(background_processes)))" '
+        index($1,name "-web:")==1 {web++; if ($2!="RUNNING") bad=1}
+        index($1,name "-workers:")==1 {work++; if ($2!="RUNNING") bad=1}
+        index($1,name "-redis:")==1 {redis++; if ($2!="RUNNING") bad=1}
+        END {exit (bad || web!=2 || work!=workers || redis!=2)}
     ' <<< "$status"
 }
 validate_scheduler() {
@@ -2232,6 +2253,7 @@ validate_scheduler() {
         ../env/bin/python - "$SITE" "$TIMEZONE" "$DEVELOPER" "$1://$SITE" <<'PY'
 import sys
 import frappe
+from frappe.utils import get_url
 from frappe.utils.scheduler import is_scheduler_disabled
 site, zone, dev, canonical = sys.argv[1:]
 frappe.init(site)
@@ -2243,6 +2265,10 @@ try:
         raise RuntimeError("Unexpected site timezone")
     if frappe.conf.developer_mode != int(dev) or frappe.conf.host_name != canonical:
         raise RuntimeError("Unexpected site configuration")
+    if frappe.conf.restart_supervisor_on_update is not True or frappe.conf.restart_systemd_on_update is not False:
+        raise RuntimeError("Unexpected production service manager flags")
+    if get_url() != canonical:
+        raise RuntimeError("Effective canonical URL differs from configured public URL")
 finally:
     frappe.destroy()
 PY
@@ -2258,8 +2284,7 @@ validate_private() {
     app_at "$SITE_DIR" rm -- "private/files/$probe" || return 1
     [[ $readable == yes && $code =~ ^(401|403|404)$ && $internal == 404 ]] &&
         protected_file "$SITE_DIR/site_config.json" &&
-        protected_file "$BENCH_DIR/sites/common_site_config.json" &&
-        ! runuser -u www-data -- stat "$SITE_DIR/private/backups/." >/dev/null 2>&1
+        protected_file "$BENCH_DIR/sites/common_site_config.json"
 }
 validate_public_file() {
     local scheme=$1 probe body
@@ -2297,14 +2322,148 @@ validate_untrusted_origin() {
         -H 'Origin: https://invalid.example.org' -o /dev/null -w '%{http_code}' 2>/dev/null) || return 1
     [[ $code == 403 ]]
 }
-validate_pdf() {
-    if [[ $PDF == wkhtmltopdf ]]; then
-        [[ $(wkhtmltopdf --version) == *'with patched qt'* ]]
-    else
-        provision_at "$BENCH_DIR/sites" 2m ../env/bin/python -c \
-            'import sys; from frappe.utils.print_utils import setup_chromium; sys.exit(0 if setup_chromium() == "/usr/bin/google-chrome-stable" else 1)' \
-            >/dev/null 2>&1 && app_at "$BENCH_DIR" google-chrome-stable --version >/dev/null 2>&1
-    fi
+pdf_executable() {
+    case $PDF in
+        wkhtmltopdf) printf '%s\n' /usr/local/bin/wkhtmltopdf ;;
+        chromium) printf '%s\n' /usr/bin/google-chrome-stable ;;
+        *) return 1 ;;
+    esac
+}
+configure_pdf_browser() {
+    [[ $PDF == chromium && $TLS == 1 ]] || return 0
+    # Current Chrome can block plain-HTTP DevTools print navigation before
+    # Frappe can intercept it. Exempt only the explicitly selected HTTP site.
+    [[ ! -e $CHROME_HTTP_POLICY && ! -L $CHROME_HTTP_POLICY ]] ||
+        die 'The OSDuo Chrome HTTP policy path already exists.'
+    # install -d uses the current umask for newly created intermediate paths.
+    [[ -d ${CHROME_HTTP_POLICY%/*} ]] ||
+        (umask 022; install -d -m 0755 -o root -g root "${CHROME_HTTP_POLICY%/*}")
+    jq -n --arg site "$SITE" '{HttpAllowlist:[$site]}' | root_config 0644 "$CHROME_HTTP_POLICY"
+    readable_by "$APP_USER" "$CHROME_HTTP_POLICY"
+}
+pdf_version_matches() {
+    case $PDF in
+        wkhtmltopdf) [[ $1 == 'wkhtmltopdf '*'(with patched qt)' ]] ;;
+        chromium) [[ $1 == 'Google Chrome '* ]] ;;
+        *) return 1 ;;
+    esac
+}
+verify_pdf_package() {
+    local binary version
+    binary=$(pdf_executable) || return 1
+    # Chrome's package wrapper creates an xdg MIME file even with --version.
+    # Give this pre-account probe a throwaway home, never the administrator's.
+    # shellcheck disable=SC2016
+    version=$(runuser -u nobody -- /usr/bin/env -i PATH="$PATH" LC_ALL=C \
+        /usr/bin/bash -c '
+            HOME=$(mktemp -d) || exit
+            export HOME
+            trap '\''rm -rf -- "$HOME"'\'' EXIT
+            timeout --kill-after=2s 15s "$1" --version
+        ' bash "$binary") || return 1
+    pdf_version_matches "$version" || return 1
+    pass "Installed PDF runtime: $binary — $version"
+}
+validate_pdf_runtime() {
+    local expected version resolved
+    PDF_BINARY='' PDF_VERSION=''
+    expected=$(pdf_executable) || return 1
+    # shellcheck disable=SC2016
+    resolved=$(app_at "$APP_HOME" timeout --kill-after=2s 10s bash -c 'command -v -- "$1"' bash "${expected##*/}") || return 1
+    [[ $resolved == "$expected" ]] || return 1
+    version=$(app_at "$APP_HOME" timeout --kill-after=2s 15s "$resolved" --version) || return 1
+    pdf_version_matches "$version" || return 1
+    PDF_BINARY=$resolved PDF_VERSION=$version
+    info "$PDF_BINARY — $PDF_VERSION"
+}
+validate_service_path() {
+    local pid
+    pid=$(supervisorctl pid "$BENCH_NAME-web:osduo-web-00") || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    # Reading as the process owner also works without root's CAP_SYS_PTRACE.
+    app_at "$BENCH_DIR" /usr/bin/python3 - "$pid" "$APP_PATH" <<'PY'
+import os, pathlib, sys
+entries = pathlib.Path(f"/proc/{sys.argv[1]}/environ").read_bytes().split(b"\0")
+expected = b"PATH=" + os.fsencode(sys.argv[2])
+sys.exit([entry for entry in entries if entry.startswith(b"PATH=")] != [expected])
+PY
+}
+pdf_probe_program() {
+    guarded_python_header
+    cat <<'PY'
+def pdf_probe():
+    from html import escape
+    from io import BytesIO
+    from shutil import which
+    from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
+    import frappe
+    from frappe.utils import get_url
+    from frappe.utils.pdf import get_pdf
+    from pypdf import PdfReader
+
+    site, canonical, engine, binary, resource = sys.argv[1:]
+    frappe.init(site)
+    try:
+        frappe.connect()
+        require(get_url() == canonical, "incorrect_effective_print_url")
+        if engine == "chromium":
+            from frappe.utils.pdf import get_chrome_pdf
+            require(frappe.get_common_site_config().get("chromium_path") == binary and which(binary) == binary,
+                    "incorrect_chromium_path")
+            require(frappe.db.get_single_value("Print Settings", "pdf_generator") == "chrome",
+                    "incorrect_default_pdf_engine")
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+
+        url = get_url(resource)
+        opener = build_opener(ProxyHandler({}), NoRedirect())
+        with opener.open(url, timeout=8) as response:
+            require(response.geturl() == url and response.read(512) == b"#osduo-pdf-marker { display: block !important; }\n",
+                    "print_resource_unavailable")
+        marker = "OSDuo PDF resource check"
+        html = (f'<html><head><link rel="stylesheet" href="{escape(url, quote=True)}"></head>'
+                f'<body><p id="osduo-pdf-marker" style="display:none">{marker}</p></body></html>')
+        content = (get_chrome_pdf(None, html, {}, None, pdf_generator="chrome")
+                   if engine == "chromium" else get_pdf(html))
+        require(isinstance(content, bytes) and content.startswith(b"%PDF-"), "invalid_pdf_bytes")
+        pages = PdfReader(BytesIO(content)).pages
+        require(len(pages) > 0, "pdf_has_no_pages")
+        require(marker in " ".join(" ".join((p.extract_text() or "").split()) for p in pages),
+                "pdf_expected_content_missing")
+    finally:
+        frappe.destroy()
+
+guarded(pdf_probe)
+PY
+}
+validate_pdf_render() {
+    local scheme=$1 probe program rc=0
+    [[ -n ${PDF_BINARY:-} ]] || return 1
+    probe=$(openssl rand -hex 16) || return 1
+    probe=osduo-pdf-$probe.css
+    # Public, inert CSS with no credentials. An exclusive create avoids collisions.
+    # shellcheck disable=SC2016
+    app_at "$SITE_DIR" bash -c 'set -o noclobber; printf "%s\n" "#osduo-pdf-marker { display: block !important; }" >"public/files/$1"' \
+        bash "$probe" || return 1
+    PDF_PROBE_FILE=$probe
+    program=$(pdf_probe_program) || { remove_pdf_probe; return 1; }
+    diagnostic_cmd 'Native PDF and canonical resource rendering' provision_at "$BENCH_DIR/sites" 3m \
+        ../env/bin/python -c "$program" "$SITE" "$scheme://$SITE" "$PDF" "$PDF_BINARY" "/files/$probe" </dev/null || rc=$?
+    remove_pdf_probe || return 1
+    return "$rc"
+}
+remove_pdf_probe() {
+    [[ -n ${PDF_PROBE_FILE:-} ]] || return 0
+    app_at "$SITE_DIR" rm -f -- "public/files/$PDF_PROBE_FILE" || return 1
+    PDF_PROBE_FILE=''
+}
+validate_backup_privacy() {
+    local folder=$SITE_DIR/private/backups status
+    [[ -d $folder && ! -L $folder && $(stat -c '%U:%a' "$folder") == "$APP_USER:700" ]] &&
+        ! runuser -u www-data -- stat "$folder/." >/dev/null 2>&1 || return 1
+    status=$(local_get "$1" /backups/osduo-nonexistent -o /dev/null -w '%{http_code}') || return 1
+    [[ $status == 404 ]]
 }
 validate_bindings() {
     local rows
@@ -2370,8 +2529,11 @@ finish_validation() {
     check 'Realtime socket ownership, mode and web-user access' retry 10 2 validate_socket_permissions
     check 'Socket.IO polling and WebSocket upgrade' retry 3 2 validate_socket "$scheme"
     check 'Cross-origin Socket.IO request rejected' validate_untrusted_origin "$scheme"
-    check 'PDF runtime available' validate_pdf
-    check 'Scheduler, timezone, developer mode and canonical URL' validate_scheduler "$scheme"
+    check 'PDF executable accessible to application account' validate_pdf_runtime
+    check 'Running Gunicorn inherits controlled runtime PATH' validate_service_path
+    check 'Scheduler, site settings and effective canonical URL' validate_scheduler "$scheme"
+    check 'Native PDF rendering with canonical HTTP(S) resources' validate_pdf_render "$scheme"
+    check 'Backup directory is private and HTTP backup route blocked' validate_backup_privacy "$scheme"
     check 'Service startup enabled and active' validate_services
     check 'Backend TCP listeners only on loopback' validate_bindings
     if [[ $FIREWALL == y ]]; then
@@ -2392,7 +2554,7 @@ finish_validation() {
     label 'Failed checks' "$FAILURES"
     label 'Execution warnings' "$WARNINGS"
     label 'Restricted installation log' "$LOG"
-    info 'Manual checks: browser login, authenticated realtime, PDF and attachments.'
+    info 'Manual checks: browser login, authenticated realtime, document downloads and attachments.'
     info 'Also verify reboot persistence, firewall reachability and client TLS trust.'
     (( FAILURES == 0 )) || die 'One or more acceptance checks failed.'
     pass 'Installation checks passed.'
@@ -2401,7 +2563,7 @@ finish_validation() {
 }
 temporary_clean() {
     [[ -z $DB_ADMIN && ! -e $TMP/maria.cnf && ! -e $TMP/github.credential && ! -e $TMP/git-credential-osduo &&
-        ! -e $TMP/bootstrap && ! ${ADMIN_PASSWORD+set} && ! ${GITHUB_PAT+set} &&
+        ! -e $TMP/bootstrap && -z ${PDF_PROBE_FILE:-} && ! ${ADMIN_PASSWORD+set} && ! ${GITHUB_PAT+set} &&
         ! ${SITE_DB_PASSWORD+set} && ! ${DB_ADMIN_PASSWORD+set} && $PACKAGE_POLICY == 0 ]] || return 1
     rm -rf -- "$TMP" && [[ ! -e $TMP ]] || return 1
     TMP=''
@@ -2459,6 +2621,8 @@ execute_installation() {
     stage 5
     make_user
     stage 6
+    validate_pdf_runtime || die 'PDF package is missing or its executable is unusable as the application account.'
+    pass 'PDF executable and runtime version verified before Bench installation.'
     install_runtimes
     stage 7
     prepare_app_repos
@@ -2483,6 +2647,8 @@ execute_installation() {
     configure_permissions
     start_application_services
     retry 30 2 direct_ping || die 'Gunicorn never returned a Frappe ping on loopback.'
+    enable_supervisor_mode
+    retry 30 2 direct_ping || die 'Gunicorn did not recover after enabling Supervisor mode.'
     pass 'Gunicorn responds on loopback under Supervisor.'
     stage 13
     configure_firewall

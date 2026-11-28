@@ -56,6 +56,8 @@ bench --site frappe.example.org clear-website-cache
 
 For tagged releases, verify the named tag/commit and deliberately move to the approved release, not a branch head. Use maintenance mode, stop scheduler and workers for incompatible schema changes, refresh ACLs, and restart affected Supervisor groups before bringing traffic back (see [administration](ADMINISTRATION_MANUAL.md)). Verify app versions, API, static assets and browser login. For multiple apps, stage a compatible set and process dependencies first. Avoid blanket `bench update --reset`, which can discard work or move unrelated apps.
 
+RC.5 uses Bench's standard Supervisor group discovery. `bench restart` leaves Redis running; `bench restart --web` leaves workers running as well. `bench update` may invoke the same restart machinery and upgrade several repositories, so first rehearse approved refs and dependencies on a clone with a verified backup. Do not export the install-time Bench reload guard into normal administration.
+
 ## Refresh public asset ACLs
 
 Snapshot first. As the Bench owner, inspect new/replaced asset directories. Use `realpath` to verify symlink targets before reapplying ACLs. For one app, with its reviewed public asset root:

@@ -2,7 +2,7 @@
 
 An interactive, standalone Bash installer for Frappe Framework v15 and v16 on **fresh, dedicated Ubuntu Server 24.04 or 26.04 LTS amd64 VMs**. It sets up one site with MariaDB, Bench-managed Redis, Supervisor and Nginx. ERPNext and other apps are optional.
 
-**Current release candidate:** v1.0.0-rc.4. T01 Attempt 3 passed MariaDB socket authentication and Bench initialization but failed during Frappe site bootstrap. RC.4 fixes the bootstrap invocation, prevents premature Bench service restarts, and records sanitized failure diagnostics. **T01 Attempt 4 on a clean VM is pending.** Do not use the installer to upgrade, repair, or add a site to an existing server.
+**Current development candidate:** v1.0.0-rc.5. T01 Attempt 4 (RC.4) failed automated PDF validation; later manual verification did not change that result. RC.5 validates both the effective public URL and native PDF rendering, and uses standard Bench restart groups. See [test results](docs/TEST_RESULTS.md) for evidence and remaining acceptance gates. Do not use the installer to upgrade, repair, or add a site to an existing server.
 
 | Profile | What goes on the site |
 |---|---|
@@ -32,4 +32,4 @@ sudo ./install.sh
 - [Custom apps and private repositories](docs/CUSTOM_APP_MANAGEMENT.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Development results and VM acceptance matrix](docs/TEST_RESULTS.md) · [Changelog](CHANGELOG.md)
 
-Run `./tests/validate.sh` for non-destructive development checks (Bash, ShellCheck, Python 3.11+ and Git). No installer checkout, automation platform, or extra files are needed at runtime. Licensed under [MIT](LICENSE).
+Run `./tests/validate.sh` for non-destructive development checks (Bash, ShellCheck, Python 3.11+, Git and jq). No installer checkout, automation platform, or extra files are needed at runtime. Licensed under [MIT](LICENSE).

@@ -15,7 +15,7 @@ supported_host "$OS_ID" "$OS_VERSION" "$ARCH"
 set_versions "$VERSION" "$OS_VERSION"
 APP_USER=frappe APP_HOME=/home/frappe BENCH_DIR=/home/frappe/frappe-bench
 APP_PATH="$APP_HOME/.local/bin:$RUNTIME/bin:/usr/local/bin:/usr/bin:/bin"
-SITE=frappe.example.org WEB_WORKERS=2 BACK_WORKERS=1 TIMEZONE=Etc/UTC DEVELOPER=0
+SITE=frappe.example.org WEB_WORKERS=2 BACK_WORKERS=1 TIMEZONE=Etc/UTC DEVELOPER=0 TLS=1
 [[ ! -e $BENCH_DIR && ! -e $RUNTIME && ! -e /var/log/osduo-frappe ]] || exit 2
 TARGET=$OS_VERSION
 trap cleanup EXIT
@@ -26,6 +26,7 @@ export PATH="$HOME/.local/bin:/opt/osduo-frappe/bin:$PATH"
 SH
 chmod 0700 "$APP_HOME"
 stage 6
+validate_pdf_runtime
 install_runtimes
 stage 7
 standard_matrix
@@ -95,6 +96,7 @@ if [[ ${OSDUO_TEST_FULL:-no} == yes ]]; then
     configure_permissions
     start_application_services
     retry 30 2 direct_ping || die 'Integration: Gunicorn did not respond.'
+    enable_supervisor_mode
     retry 15 2 validate_supervisor || die 'Integration: Supervisor process set did not become ready.'
     # Use the real generated fragments; activate Nginx directly instead of systemd.
     stage 13
@@ -112,6 +114,41 @@ if [[ ${OSDUO_TEST_FULL:-no} == yes ]]; then
     validate_socket http
     validate_untrusted_origin http
     validate_scheduler http
+    validate_pdf_runtime
+    validate_service_path
+    validate_pdf_render http
+    validate_backup_privacy http
+    validate_bindings
+    [[ -z $(find "$SITE_DIR/public/files" -maxdepth 1 -name 'osduo-pdf-*.css' -print -quit) ]]
+    pass 'Native PDF, canonical resources, runtime PATH and backup protection verified.'
+    if [[ $PROFILE != 1 ]]; then
+        diagnostic_cmd 'ERPNext standard document PDF' provision_at "$BENCH_DIR/sites" 3m \
+            ../env/bin/python - "$SITE" <<'PY'
+import sys
+from io import BytesIO
+import frappe
+from pypdf import PdfReader
+
+frappe.init(sys.argv[1])
+try:
+    frappe.connect()
+    frappe.set_user("Administrator")
+    marker = "OSDuo Fixture Item Group"
+    # An unsaved document avoids depending on company setup or leaving test records.
+    doc = frappe.get_doc({"doctype": "Item Group", "name": marker, "item_group_name": marker, "is_group": 1})
+    content = frappe.get_print(doc.doctype, doc.name, doc=doc, print_format="Standard", as_pdf=True)
+    assert content.startswith(b"%PDF-")
+    pages = PdfReader(BytesIO(content)).pages
+    assert pages and marker in " ".join(" ".join((p.extract_text() or "").split()) for p in pages)
+finally:
+    frappe.destroy()
+PY
+        pass 'ERPNext standard document PDF verified.'
+    fi
+    if [[ ${OSDUO_TEST_ADMIN:-no} == yes ]]; then
+        python3 "$ROOT/tests/integration-admin.py" "$BENCH_DIR" "$SITE"
+        retry 15 2 api_ping http
+    fi
 fi
 temporary_clean
 pass 'Disposable container integration completed.'

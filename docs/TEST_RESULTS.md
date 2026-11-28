@@ -14,7 +14,9 @@ The blocker was a false assumption that `@@external_user` must be `root`. A conf
 
 **Attempt 3 (v1.0.0-rc.3): Failed at Stage 10.** Preflight, dependencies, QEMU, swap, timezone, Linux account, runtimes, repository validation, MariaDB security (including both socket authentication probes), Bench initialization and both Redis instances passed. The site database/account, temporary administrator cleanup and `0600` site configuration were present. Only 13 initial tables existed and no add-on was installed. The v15 `_new_site` body executes `list(install_apps)` just after creating those tables; with the omitted parameter this raises `TypeError`. The original traceback was discarded, but executing the exact upstream function body with fixture storage reproduced the error. Bench 5.31.1 also attempted a premature `sudo supervisorctl restart` during init, before there was an app group.
 
-**Attempt 4 (v1.0.0-rc.4): Pending.** Restore the clean OS snapshot and repeat the same selections. In addition to the earlier checks, require no unexpected sudo prompt, complete site bootstrap, all three requested apps, built assets, a healthy scheduler and HTTP services, correct public and private file behavior, and post-reboot smoke checks.
+**Attempt 4 (v1.0.0-rc.4): Failed Stage 14.** Stages 1–13 passed with ERPNext, HRMS and India Compliance. The final check could not resolve the already-installed patched-Qt executable under the restricted root PATH. Frappe's `get_url()` also appended the loopback Gunicorn port although the stored host name was correct. The VM operator subsequently verified Administrator login, workspaces, document creation, public/private attachments, authenticated realtime, background jobs, native document PDF after correcting the Supervisor flag, backup and same-site restoration, Supervisor recovery and reboot persistence. These are manual results after a failed automated installation, not a pass for RC.4.
+
+**Attempt 5 (v1.0.0-rc.5): Pending.** Restore the clean snapshot and repeat the T01 selections with the review copy. Require all 14 stages to pass without new sudo prompts or manual fixes. Check the reported PDF executable, effective `get_url()`, a standard ERPNext document PDF, and both Bench restart modes. Repeat browser login, authenticated realtime, attachments and a background job; verify protected backup export and rehearse same-site restore on a separate snapshot. Reboot and recheck services, PDF, backend binds, swap and login PATH. Native TLS, an existing reverse proxy, optional host security and v16 require separate acceptance.
 
 ## Development checks
 
@@ -24,7 +26,7 @@ The blocker was a false assumption that `@@external_user` must be `root`. A conf
 NGINX_TEST_BIN=/path/to/nginx ./tests/validate.sh
 ```
 
-The test requires Bash, ShellCheck, Git and Python 3.11+. Optional Nginx configuration testing also uses OpenSSL to create a disposable certificate. It uses temporary fixtures, no `sudo`, no running services and no real credentials or deployment.
+The test requires Bash, ShellCheck, Git, jq and Python 3.11+. Optional Nginx configuration testing also uses OpenSSL to create a disposable certificate. It uses temporary fixtures, no `sudo`, no running services and no real credentials or deployment.
 
 | Check | Result |
 |---|---|
@@ -70,30 +72,40 @@ Compared the generic installer with the v15 Bash sequence and the v16 dependency
 
 ## Running the bootstrap tests
 
-`./tests/validate.sh` runs without a database. For direct upstream compatibility, point `OSDUO_UPSTREAM_DIR` at snapshots containing `15-installer.py`, `15-database.py`, `16-installer.py`, `16-database.py`, and optionally `bench-reload.py` (the upstream `frappe/installer.py`, `frappe/database/__init__.py`, and `bench/utils/bench.py` at the revisions listed above). The test executes the extracted function bodies over fixture storage; it does not equate that with a real database.
+`./tests/validate.sh` runs without a database. For direct upstream compatibility, point `OSDUO_UPSTREAM_DIR` at snapshots containing `15-installer.py`, `15-database.py`, `16-installer.py`, `16-database.py`, and optionally `bench-reload.py`, `15-url.py` and `16-url.py` (upstream `frappe/installer.py`, `frappe/database/__init__.py`, `bench/utils/bench.py` and `frappe/utils/data.py` at the revisions in the compatibility matrix). The source tests use fixture storage/configuration; they do not equate that with a real database or live HTTPS.
 
-The optional `tests/integration-bootstrap.sh` is for a **disposable Ubuntu Docker container**, run as root with a read-only test checkout, no published ports, and no host service/config mounts. Install MariaDB server/client and development libraries, Redis, Supervisor, Nginx, ACL tools, sudo, Python 3, git, CA certificates, curl, OpenSSL, pkg-config, build tools, xz, gzip, file, tar, unzip and jq inside the container first. Create the `frappe` account with a home directory and login shell. Use `bash tests/integration-bootstrap.sh 15 5` on Noble for the T01 application set or `bash tests/integration-bootstrap.sh 16 1` on Resolute for standalone. `OSDUO_TEST_FULL=yes` adds app install/build/migrate and HTTP/access/service checks; `OSDUO_TEST_BOOTSTRAP_FAILURE=yes` injects a nonexistent database identity and verifies cleanup instead. These tests start packaged processes directly inside the container, not via systemd; they do not run the host installer or change the laptop's services.
+The optional `tests/integration-bootstrap.sh` is for a **disposable Ubuntu Docker container**, run as root with a read-only checkout, no published ports, and no host service/config mounts. Use matching APT packages and the correct PDF runtime. Create the `frappe` account with a home directory and login shell. Use `bash tests/integration-bootstrap.sh 15 5` on Noble for the T01 application set or `bash tests/integration-bootstrap.sh 16 1` on Resolute for standalone. `OSDUO_TEST_FULL=yes` adds app install/build/migrate, HTTP/access/service checks and native PDF. `OSDUO_TEST_ADMIN=yes` adds password-authenticated Bench restarts and standard backup verification. `OSDUO_TEST_BOOTSTRAP_FAILURE=yes` injects a nonexistent database identity and verifies cleanup instead. The address mapping below is a container-only fixture, not an installer or deployment workaround.
 
 Example T01 application integration from the repository root:
 
 ```bash
 docker run --rm --cpus=2 --memory=5g \
   --mount "type=bind,source=$PWD,target=/checkout,readonly" \
-  -e OSDUO_TEST_FULL=yes ubuntu:24.04 bash -ec '
+  --add-host frappe.example.org:127.0.0.1 \
+  -e OSDUO_TEST_FULL=yes -e OSDUO_TEST_ADMIN=yes ubuntu:24.04 bash -ec '
     export DEBIAN_FRONTEND=noninteractive
-    printf "#!/bin/sh\nexit 101\n" >/usr/sbin/policy-rc.d
-    chmod 755 /usr/sbin/policy-rc.d
     apt-get update
-    apt-get install -y --no-install-recommends \
-      mariadb-server libmariadb-dev libmariadb-dev-compat redis-server \
-      supervisor nginx acl sudo python3 git ca-certificates curl openssl \
-      build-essential pkg-config xz-utils gzip file tar unzip jq
+    apt-get install -y --no-install-recommends curl ca-certificates gpg python3-apt
+    (
+      source /checkout/install.sh
+      systemctl() { return 0; }  # Container only: no systemd
+      systemd-detect-virt() { echo none; }
+      detect_host
+      VERSION=15 TARGET=$OS_VERSION SITE=frappe.example.org TLS=1 FIREWALL=n BAN=n
+      set_versions "$VERSION" "$TARGET"
+      trap cleanup EXIT
+      start_log
+      package_setup
+      mv "$LOG" /tmp/osduo-packages.log
+      rmdir /var/log/osduo-frappe
+      LOG=
+    )
     useradd -m -U -s /bin/bash -G sudo frappe
     bash /checkout/tests/integration-bootstrap.sh 15 5
   '
 ```
 
-### Container evidence
+### RC.4 container evidence
 
 - **Ubuntu 24.04 / Frappe v15 / MariaDB 10.11.14 / Redis 7:** Real initialization reached a complete Framework schema, verified Administrator credentials and `frappe` registration without an early Supervisor restart. An earlier container run reproduced a stale Framework-only module map during ERPNext's setup hook: it resolved an ERPNext DocType under `frappe.core`. After separating package preparation from site installation and refreshing the cache, a fresh container installed ERPNext 15.127.0, HRMS 15.64.10 and India Compliance 15.33.2. It built assets, migrated the site, and passed the Supervisor, Gunicorn, Nginx, scheduler, public/private file and realtime probes. The final site had 877 tables and no temporary provisioning account or credential directory. RC.4 does not retry or overwrite a partial site.
 - **Ubuntu 26.04 / Frappe v16 / MariaDB 11.8.6 / Redis 8:** Real standalone bootstrap, asset build, migration, scheduler, Supervisor child processes, direct Gunicorn, and Nginx passed in a disposable container. Actual web-user access checks passed for compiled assets, public files and the realtime socket, with HTTP private-file denial, protected credentials and cross-origin rejection. Forced fixture failure against a nonexistent identity produced a sanitized `CommandFailedError` trace, preserved partial state and left no temporary credentials or provisioning account.
@@ -106,7 +118,7 @@ Use a clean snapshot for each test. Capture image/version, OS updates, installed
 
 | Ubuntu Server (amd64) | Frappe | Profile/smoke focus | Status |
 |---|---|---|---|
-| 24.04 Minimal | v15 | T01 ERPNext + HRMS + India Compliance, 2 vCPU/4 GB and patched Qt | Attempts 1–3 failed; Attempt 4 pending |
+| 24.04 Minimal | v15 | T01 ERPNext + HRMS + India Compliance, 2 vCPU/4 GB and patched Qt | Attempts 1–4 failed; Attempt 5 pending |
 | 24.04 Minimal | v16 | Standalone, upstream MariaDB, Chromium | Pending |
 | 24.04 Full | v15 | ERPNext + HRMS | Pending |
 | 24.04 Full | v16 | ERPNext + HRMS | Pending |
@@ -133,3 +145,51 @@ Use a clean snapshot for each test. Capture image/version, OS updates, installed
 | Network and failure safety | Nonstandard/socket-activated SSH port, preexisting UFW rules, Fail2ban, no guest-agent channel, insufficient storage, existing DB/port rejection and cleanup on fault | Pending |
 
 Before changing any row to passed, record **actual VM evidence** for that row. Do not mark a deployment validated merely because preflight, static checks or the localhost ping passed.
+## RC.5 architecture and defect register
+
+The v15 Bash reference uses `bench setup supervisor` and adjusts the result. Bench 5.31.1's template names groups using the Bench directory basename; its restart implementation selects web or web plus workers and deliberately leaves Redis alone. RC.5 adopts those **group** names and removes the custom `supervisor_restart_cmd` override. It retains the root-owned split fragments because Redis must start before bootstrap and the upstream defaults do not supply the exact loopback, Unix-socket ownership, runtime environment, logging and worker-count policy. Do not symlink application-writable generated configurations into `/etc`.
+
+| Area | RC.5 decision |
+|---|---|
+| Bench and applications | Use stock `init`, `get-app`, `install-app`, `clear-cache`, `build` and `migrate`. Retain verified refs, dependency order, cache refresh, scoped PAT helper and detached `FRAPPE_DOCKER_BUILD` provisioning: the Bench init reload can run before production flags exist. |
+| Site and database | Retain the in-process bootstrap adapter: it passes secrets on stdin, protects the SQL client password, validates schema and avoids interactive rollback. Socket-root policy and scoped grants remain unchanged. |
+| Redis and Supervisor | Keep loopback-only protected cache/queue configs, early activation, root-controlled fragments and two worker groups. Replace the custom restart override with the stock `frappe-bench-{web,workers,redis}` contract. Apply Supervisor mode only after app configuration and direct readiness. |
+| Nginx and Socket.IO | Keep explicit Host and Origin checks, trusted headers, private X-Accel mapping, backup denial, exact service-user ACL probes, Unix socket and certificate/renewal workflow. Stock `bench setup production` is not a safe drop-in replacement. |
+| Runtime and validation | Keep version-specific APT/Python/Node/Yarn setup; privileged host commands use system paths, application commands use the controlled app PATH and the service definitions use the same PATH. Keep active readiness and exposure probes; PDF now uses native engines with an HTTP(S) dependency and parsed content. Queue execution, interactive sessions and reboot are extended acceptance tests. |
+| Administration | Stock Bench build/get-app/migrate/backup/restore commands are not wrapped. `bench update` uses the same reload code; review refs/dependencies and take verified backups before updating. Updating production apps was not used as a test. Stock restore has a SQL-client process-argument limitation; see the restoration guide. |
+
+| ID | RC.5 change or acceptance requirement |
+|---|---|
+| RC-029 | Resolve each known executable in the app environment; never extend root PATH. |
+| RC-030 | Compare live Gunicorn PATH to the controlled application PATH. |
+| RC-031 | Probe runtime as an unprivileged account after APT and as the app user before Bench. |
+| RC-032 | Report PDF executable path and version. |
+| RC-033 | Parse native PDF output and verify pages and expected text. |
+| RC-034 | Test restricted PATH with rejected shadow/unpatched binaries. |
+| RC-035 | Reviewed root/system versus app runtime command resolution; no binary symlinks added for PDF. |
+| RC-036 | Container harness calls the installer validation functions; see actual evidence below. |
+| RC-037 | Require a real canonical stylesheet retrieval and PDF content that depends on it. |
+| RC-038 | Separate the canonical URL from loopback Gunicorn. |
+| RC-039 | Exercise an ERPNext standard Item Group PDF in the application-profile integration case; repeat document download in the browser. |
+| RC-040 | Document trusted-edge settings and PDF route checks; live edge acceptance still required. |
+| RC-041 | Set typed Supervisor mode after service readiness, keeping systemd mode disabled. |
+| RC-042 | Use standard Bench restart groups; optional container test checks changed PIDs under password-protected sudo. |
+| RC-043 | Require the real `get_url()` and exercise upstream HTTP/HTTPS URL functions with fixture configuration. |
+| RC-044 | Remove restart override; retain only justified custom security and deployment behavior described above. |
+| RC-045 | Owner-only backup directory, blocked HTTP route and explicit export precautions. |
+| RC-046 | Restore guide covers integrity, isolation, minimum scoped grants, immediate cleanup and upstream limitations. |
+| RC-047 | Separate reference-only change-impact assessment; no deployment changes. |
+| RC-048 | Verify effective settings, service PATH, actual render and backup privacy, not configuration presence alone. |
+
+Additional integration findings: Frappe's typed `set-config` parses Python literals, so the production flag must be `True`; `true` failed with `ValueError`. Container root without `CAP_SYS_PTRACE` could not read the app UID's `/proc/<pid>/environ`; the validator now reads it as the exact process owner. Chrome's package wrapper writes MIME setup files even for `--version`; the pre-account probe supplies an isolated temporary home.
+
+### RC.5 test evidence
+
+**RC-049 — Chrome HTTP print navigation:** Chrome 158 returned `ERR_BLOCKED_BY_CLIENT` before the expected DevTools event, surfacing upstream as `CancelledError`. HTTPS rendered without an exception. Explicit HTTP-only v16 installs now use a root-owned, exact-host `HttpAllowlist`; no global downgrade, TLS bypass, browser flag override, source patch or old browser pin is used.
+
+- **Static, fixture and extracted upstream code:** Bash syntax, ShellCheck 0.11.0, embedded Python, whitespace, generated HTTP/HTTPS Nginx syntax and the existing regression suite passed. Added restricted PDF PATH and typed production-flag regressions. The actual v15/v16 `get_url()` bodies were exercised with HTTP and HTTPS configuration, and the Bench 5.31.1 provisioning reload guard was tested using upstream source.
+- **Ubuntu 24.04 / v15 T01 app stack:** Real Frappe, ERPNext, HRMS and India Compliance installation and migration passed. A targeted retest after correcting typed flags and the process-owner PATH check passed HTTP, native patched-Qt PDF with canonical resources, standard ERPNext Item Group printing using an in-memory document, backend listener restrictions, realtime and file access probes. Both stock Bench restart modes with normal sudo authentication changed exactly the expected process PIDs. Stock backup produced readable database/file archives; Nginx could neither open nor serve the actual site config backup.
+- **Ubuntu 26.04 / v15 standalone:** After reusing the isolated runtime setup and retesting the corrected Stage 12/validation functions, real native PDF over HTTP and locally trusted HTTPS passed. An additional test switched to a fixture TLS edge proxy forwarding to the backend's HTTP listener and verified the HTTPS canonical PDF and realtime. Both stock Bench restart variants and protected backup passed. The trusted fixture certificate and hostname mapping existed only in the disposable test environment.
+- **Ubuntu 24.04 and 26.04 / v16 standalone:** Real Frappe `8b19f8c8e334` bootstrap, assets and migration passed with MariaDB 11.8 and Redis 7/8 respectively. Corrected Stage 12 and subsequent functions passed canonical HTTP, native Chrome PDF, live Gunicorn PATH, file access, realtime, anonymous backup denial and loopback checks. Both Bench restart variants and stock backup passed. The 26.04 container also passed locally trusted HTTPS and fixture TLS edge-to-HTTP PDF and realtime without the Chrome HTTP exception.
+
+The above runs exercise the real installer functions but do not constitute one uninterrupted fresh run of the final source or a systemd-backed VM test. The initial container APT provisioning attempts were repeated with a no-systemd shim. New browser sessions, live public ACME, actual proxy infrastructure, firewall behavior, reboot, v16 business apps, live private PATs, controlled same-site restore on RC.5, fresh-server recovery and application upgrades were not exercised. RC.4's manual v15 same-site restore remains historical evidence only.

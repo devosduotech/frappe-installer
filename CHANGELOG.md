@@ -1,6 +1,13 @@
 # Changelog
 
-## v1.0.0-rc.4 — T01 Attempt 4 pending
+## v1.0.0-rc.5 — T01 Attempt 5 pending
+
+- Resolve and execute the PDF runtime as the application user without widening root's PATH. Report its version and verify readable native PDF output whose content depends on a resource fetched through the real site URL.
+- For v16 HTTP-only installations, allow exactly the selected hostname in Chrome's managed HTTP policy so native print navigation works. Other sites and HTTPS certificate verification are unaffected.
+- Enable Supervisor mode only after app groups are ready. Verify `frappe.utils.get_url()` and use Bench's native restart group selection, including `--web`.
+- Restrict backup traversal to the application user and block the web backup route. Clarify backup export and restoration precautions.
+
+## v1.0.0-rc.4 — T01 Attempt 4 failed final validation
 
 - Pass an explicit empty `install_apps` list to Frappe bootstrap, and validate the completed schema, site database identity, Administrator credential, registered app and scheduler state.
 - Keep SQL import passwords in a short-lived `0600` MariaDB defaults file. Check both v15/v16 signatures and positional/keyword bindings; leave MariaDB root authentication unchanged.

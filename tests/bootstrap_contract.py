@@ -8,7 +8,9 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import urljoin, urlsplit
 
 
 installer, work = map(Path, sys.argv[1:3])
@@ -18,6 +20,9 @@ program = subprocess.check_output(
 )
 password, administrator = "ab" * 32, "Fixture administrator password"
 compile(program, "<installer-bootstrap>", "exec")
+compile(subprocess.check_output(
+    ["bash", "-c", 'source "$1"; pdf_probe_program', "fixture", str(installer)], text=True
+), "<installer-pdf-probe>", "exec")
 
 
 def function_body(path, name):
@@ -198,3 +203,21 @@ if upstream and (upstream / "bench-reload.py").is_file():
     with patch.dict(os.environ, {"FRAPPE_DOCKER_BUILD": "1"}):
         common["restart_supervisor_processes"]()
     print("PASS: Bench 5.31.1 upstream reload guard")
+
+if upstream and all((upstream / f"{major}-url.py").is_file() for major in (15, 16)):
+    for major in (15, 16):
+        conf = SimpleNamespace(host_name=None, http_port=None, webserver_port=8000,
+                               restart_supervisor_on_update=False, restart_systemd_on_update=False,
+                               developer_mode=major == 16)
+        frappe = SimpleNamespace(conf=conf, local=SimpleNamespace(conf=conf))
+        ns = dict(frappe=frappe, urljoin=urljoin, url_contains_port=lambda url: urlsplit(url).port is not None)
+        exec(function_body(upstream / f"{major}-url.py", "get_url"), ns)
+        for scheme in ("http", "https"):
+            canonical = f"{scheme}://fixture.example.org"
+            conf.host_name = canonical
+            conf.restart_supervisor_on_update = False
+            assert ns["get_url"]() == canonical + ":8000", major
+            conf.restart_supervisor_on_update = True
+            assert ns["get_url"]() == canonical, major
+            assert ns["get_url"]("/assets/print.css") == canonical + "/assets/print.css", major
+    print("PASS: Upstream v15/v16 effective HTTP/HTTPS URL with and without Supervisor mode")

@@ -1,5 +1,7 @@
 # Troubleshooting
 
+If native PDF validation fails, check the executable path/version reported as the app user, the effective `frappe.utils.get_url()` result in `bench --site <fqdn> console`, and reachability of a print asset from the application server using the canonical URL and normal certificate verification. A local Nginx ping alone does not verify DNS, edge routing or TLS trust. Do not append port `8000`, expose Gunicorn, edit hosts files, or reinstall a healthy PDF package to fix URL or PATH configuration.
+
 Review the failed stage, operation, exit status and sanitized diagnostic in `/var/log/osduo-frappe/install.log` as root. Never publish an unreviewed log or a site configuration. RC.4 retains exception types, selected traceback frames and SQL error codes; raw credential-bearing output, exception text, source lines and locals are not retained. A timeout generally exits `124` (`137` if killed after the grace period). The log may report that no structured diagnostic was available, for example if a subprocess was killed before reporting. Inspect app/Bench logs locally; they are separate from the installer log.
 
 | Symptom | Check |
