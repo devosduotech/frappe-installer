@@ -7,7 +7,7 @@ export LC_ALL=C
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset CDPATH ENV BASH_ENV
 
-RELEASE=1.0.0-rc.2
+RELEASE=1.0.0-rc.3
 UV_VERSION=0.13.10
 UV_SHA=bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
 BENCH_VERSION=5.31.1
@@ -25,19 +25,76 @@ SCHEDULER_PROCESSES=1
 STEP=configuration LOG='' TMP='' DB_ADMIN='' PACKAGE_POLICY=0 SSH_PORTS='' SSH_CLIENT_ADDR=''
 FAILURES=0 WARNINGS=0
 VERSION='' SITE='' SWAP_GIB=''
+DB_SOCKET='' INSTALLED_PYTHON='' INSTALLED_NODE='' INSTALLED_MARIADB='' INSTALLED_REDIS=''
+COLOUR=no
+RULE='------------------------------------------------------------'
+declare -ar STAGES=(
+    'Host preflight' 'System dependencies' 'Swap configuration' 'Server timezone'
+    'Linux application account' 'Runtime environment' 'Application repository validation'
+    'MariaDB configuration and validation' 'Frappe Bench initialization'
+    'Redis and site creation' 'Application installation and asset compilation'
+    'Supervisor and Nginx preparation' 'Security and web access configuration'
+    'Final installation validation'
+)
+declare -Ar APP_NAMES=(
+    [frappe]='Frappe Framework' [erpnext]='ERPNext' [hrms]='Frappe HRMS'
+    [india_compliance]='India Compliance' [crm]='Frappe CRM'
+    [helpdesk]='Frappe Helpdesk' [insights]='Frappe Insights' [telephony]='Frappe Telephony'
+)
+declare -ar PROFILE_NAMES=(
+    'Standalone Frappe' 'ERPNext' 'ERPNext + HRMS'
+    'OSDuo Business Connect (v16 only)' 'Custom application selection'
+)
 unset ADMIN_PASSWORD GITHUB_PAT DB_ADMIN_PASSWORD SITE_DB_PASSWORD
 unset MYSQL_PWD MYSQL_HOST MYSQL_HOME MYSQL_TCP_PORT MYSQL_UNIX_PORT
 declare -a APPS=() ORDER=() CUSTOM=() REQUESTED=() PKGS=()
 declare -A URL=() REF=() DEP=() PRIVATE=() ON_SITE=() REV=() MARK=()
 
-say() {
-    printf '%s\n' "$*"
-    if [[ -n $LOG ]]; then printf '%s\n' "$*" >> "$LOG"; fi
+terminal_style() {
+    local colours
+    COLOUR=no
+    if [[ -t 0 && -t 1 && ! ${NO_COLOR+x} && -n ${TERM-} && $TERM != dumb ]] &&
+       command -v tput >/dev/null && colours=$(tput colors 2>/dev/null) &&
+       [[ $colours =~ ^[0-9]+$ ]] && (( colours >= 8 )); then
+        COLOUR=yes
+    fi
 }
+style_line() {
+    local code=$1 text=$2 prefix=${3-}
+    if [[ $COLOUR == yes && -t 1 && -n $code ]]; then
+        if [[ -n $prefix ]]; then printf '\033[%sm%s\033[0m%s\n' "$code" "$prefix" "${text#"$prefix"}"
+        else printf '\033[%sm%s\033[0m\n' "$code" "$text"; fi
+    else printf '%s\n' "$text"; fi
+    if [[ -n $LOG ]]; then printf '%s\n' "$text" >> "$LOG"; fi
+}
+say() {
+    case $* in
+        'PASS  '*) style_line 32 "$*" PASS ;;
+        'WARN  '*) style_line 33 "$*" WARN ;;
+        'FAIL  '*) style_line 31 "$*" FAIL ;;
+        *) style_line '' "$*" ;;
+    esac
+}
+info() { say "INFO  $*"; }
+pass() { say "PASS  $*"; }
+skip() { say "SKIP  $*"; }
 warn() { WARNINGS=$((WARNINGS+1)); say "WARN  $*"; }
-phase() { STEP=$*; say "== $STEP =="; }
+heading() { say ''; style_line 36 "$1"; say "$RULE"; }
+section() { heading "$1 / $2"; }
+stage() {
+    local n=$1 title
+    title=${STAGES[n-1]}
+    printf -v STEP '[%02d/%02d] %s' "$n" "${#STAGES[@]}" "$title"
+    heading "$STEP"
+}
+label() { local line; printf -v line '  %-33s : %s' "$1" "$2"; say "$line"; }
+app_name() { printf '%s\n' "${APP_NAMES[$1]:-$1}"; }
 die() { say "FAIL  $*"; exit 1; }
-host_cmd() { "$@" >> "$LOG" 2>&1; }
+# Child programs sometimes force colour despite stdout being a pipe.
+plain_log() {
+    sed -E $'s/\033\\][^\a\033]*(\a|\033\\\\)//g; s/\033\\[[0-?]*[ -/]*[@-~]//g; s/[\001-\010\013-\037\177]//g'
+}
+host_cmd() { NO_COLOR=1 "$@" 2>&1 | plain_log >> "$LOG"; }
 fetch_https() { curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 600 "$@"; }
 
 # Apply intentional modes rather than inheriting the credential-safe umask.
@@ -57,7 +114,18 @@ readable_by() {
     runuser -u "$1" -- test -r "$2" || die "Service account $1 cannot read $2."
 }
 
-db_root() { /usr/bin/mariadb --no-defaults --protocol=socket --user=root --batch --skip-column-names "$@"; }
+is_os_root() { (( EUID == 0 )); }
+mariadb_socket() {
+    local os_account=$1
+    shift
+    local -a prefix=() socket=()
+    [[ -z $os_account ]] || prefix=(runuser -u "$os_account" --)
+    [[ -z ${DB_SOCKET:-} ]] || socket=("--socket=$DB_SOCKET")
+    timeout --kill-after=2s 8s "${prefix[@]}" /usr/bin/env -i LC_ALL=C \
+        /usr/bin/mariadb --no-defaults --protocol=socket "${socket[@]}" --user=root \
+        --skip-password --connect-timeout=4 --skip-reconnect --batch --skip-column-names "$@"
+}
+db_root() { mariadb_socket '' "$@"; }
 drop_db_admin() {
     [[ -n $DB_ADMIN ]] || return 0
     db_root <<< "DROP USER IF EXISTS '$DB_ADMIN'@'localhost';" >/dev/null 2>&1 || return 1
@@ -119,38 +187,58 @@ valid_zone() {
 valid_email() { [[ $1 =~ ^[A-Za-z0-9_+.-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$ && $1 != -* ]]; }
 ask() {
     local dest=$1 label=$2 fallback=${3-} input
-    printf '%s%s: ' "$label" "${fallback:+ [$fallback]}" >&2
+    printf '\n%s%s: ' "$label" "${fallback:+ [$fallback]}" >&2
     IFS= read -r input || die 'Input ended before configuration was complete.'
+    if [[ ! -t 0 ]]; then printf '\n' >&2; fi
     printf -v "$dest" '%s' "${input:-$fallback}"
 }
 choose() {
     local dest=$1 label=$2 default=$3 pattern=$4 reply
-    ask reply "$label" "$default"
-    [[ $reply =~ $pattern ]] || die "Invalid selection for $label."
+    while :; do
+        ask reply "$label" "$default"
+        [[ $reply =~ $pattern ]] && break
+        printf 'Invalid selection. Choose one of the listed values.\n' >&2
+    done
+    printf -v "$dest" '%s' "$reply"
+}
+ask_valid() {
+    local dest=$1 label=$2 fallback=$3 validator=$4 guidance=$5 mode=${6-} reply
+    while :; do
+        if [[ $mode == hidden && -t 0 ]]; then
+            read_hidden reply "$label"
+        else
+            ask reply "$label" "$fallback"
+        fi
+        if "$validator" "$reply"; then break; fi
+        printf 'Invalid input. %s\n' "$guidance" >&2
+    done
     printf -v "$dest" '%s' "$reply"
 }
 read_hidden() {
     local dest=$1 label=$2 hidden
-    printf '%s: ' "$label" >&2
+    printf '\n%s: ' "$label" >&2
     if ! IFS= read -rs hidden </dev/tty; then printf '\n' >&2; die 'Could not read secret from terminal.'; fi
     printf '\n' >&2
     printf -v "$dest" '%s' "$hidden"
 }
 get_password() {
     local dest=$1 label=$2 first second
-    read_hidden first "$label (at least 12 characters)"
-    read_hidden second "Confirm $label"
-    [[ $first == "$second" && ${#first} -ge 12 && ${#first} -le 256 && ! $first =~ [[:cntrl:]] ]] ||
-        die 'Passwords must match, be 12–256 bytes long and contain no control characters.'
+    while :; do
+        read_hidden first "$label (at least 12 characters)"
+        read_hidden second "Confirm $label"
+        if [[ $first == "$second" && ${#first} -ge 12 && ${#first} -le 256 && ! $first =~ [[:cntrl:]] ]]; then break; fi
+        printf 'Passwords must match, be 12-256 bytes, and contain no control characters.\n' >&2
+    done
     printf -v "$dest" '%s' "$first"
 }
 
 detect_host() {
-    OS_ID=unknown OS_VERSION=unknown ARCH=unknown
+    OS_ID=unknown OS_VERSION=unknown ARCH=unknown OS_NAME='Unknown Linux'
     if [[ -r /etc/os-release ]]; then
         # shellcheck disable=SC1091
         . /etc/os-release
         OS_ID=${ID:-unknown} OS_VERSION=${VERSION_ID:-unknown}
+        OS_NAME=${NAME:-Unknown Linux}
     fi
     if command -v dpkg >/dev/null; then ARCH=$(dpkg --print-architecture); else ARCH=$(uname -m); fi
 }
@@ -180,7 +268,10 @@ active_swap_kib() { awk '/^SwapTotal:/ {print $2; exit}' /proc/meminfo; }
 swap_acceptable() { (( $1 * 100 >= $2 * 95 )); }
 background_processes() { printf '%s\n' "$((2 * BACK_WORKERS))"; }
 worker_summary() {
-    say "Gunicorn workers: $WEB_WORKERS; workers per background group: $BACK_WORKERS; total background worker processes: $(background_processes); scheduler processes: $SCHEDULER_PROCESSES."
+    label 'Gunicorn workers' "$WEB_WORKERS"
+    label 'Background workers per group' "$BACK_WORKERS"
+    label 'Total background worker processes' "$(background_processes)"
+    label 'Scheduler processes' "$SCHEDULER_PROCESSES"
 }
 
 standard_matrix() {
@@ -209,48 +300,80 @@ profile_apps() {
         4) [[ $VERSION == 16 ]] || die 'Business Connect requires Frappe v16.'; add_standard crm ;;
         5)
             for app in erpnext hrms india_compliance crm helpdesk insights; do
-                choose flag "Include $app? (y/n)" n '^[yn]$'
+                choose flag "Install $(app_name "$app")? (y/n)" n '^[yn]$'
                 [[ $flag != y ]] || add_standard "$app"
             done ;;
         *) die 'Unknown installation profile.' ;;
     esac
 }
-custom_app() {
-    local url ref name access install=y app other id="custom-${#CUSTOM[@]}"
-    ask url 'GitHub HTTPS repository URL (no credentials)'
-    url=${url%/}; url=${url%.git}
-    valid_repo "$url" || die 'Enter a clean https://github.com/OWNER/REPOSITORY URL.'
+new_repo() {
+    local candidate=${1%/} app other
+    candidate=${candidate%.git}
+    valid_repo "$candidate" || return 1
+    [[ ${candidate,,} != https://github.com/frappe/frappe ]] || return 1
     for app in "${!URL[@]}"; do
         other=${URL[$app]}
-        [[ ${url,,}.git != "${other,,}" ]] || die 'Duplicate repository or standard application selected as custom.'
+        [[ ${candidate,,}.git != "${other,,}" ]] || return 1
     done
-    [[ ${url,,} != https://github.com/frappe/frappe ]] || die 'Frappe is already included.'
-    ask ref 'Git branch or release tag (short name)'
-    valid_ref "$ref" || die 'Invalid Git branch or release tag.'
-    ask name 'Frappe app name (auto detects a single hooks.py package)' auto
-    if [[ $name != auto ]]; then
-        valid_app "$name" || die 'Invalid app name (use lowercase letters, digits and underscores).'
-        [[ $name != frappe && ! ${URL[$name]+set} ]] || die 'App name is reserved or already selected.'
-        for app in "${CUSTOM[@]}"; do
-            [[ $name != "${REQUESTED[${app#custom-}]}" ]] || die 'Duplicate custom application name.'
-        done
+}
+new_app_name() {
+    local candidate=$1 app
+    [[ $candidate != auto ]] || return 0
+    valid_app "$candidate" || return 1
+    [[ $candidate != frappe && ! ${URL[$candidate]+set} ]] || return 1
+    for app in "${CUSTOM[@]}"; do
+        [[ $candidate != "${REQUESTED[${app#custom-}]}" ]] || return 1
+    done
+}
+valid_public_ip_format() {
+    local octet
+    local -a octets
+    [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    IFS=. read -ra octets <<< "$1"
+    for octet in "${octets[@]}"; do
+        [[ $octet == 0 || $octet != 0* ]] && (( octet <= 255 )) || return 1
+    done
+}
+custom_app() {
+    local url ref name access install=y id="custom-${#CUSTOM[@]}"
+    info 'Repository URLs are not echoed on an interactive terminal.'
+    ask_valid url 'GitHub HTTPS repository URL (no credentials)' '' new_repo \
+        'Use https://github.com/OWNER/REPOSITORY. Duplicate repositories are not allowed.' hidden
+    url=${url%/}; url=${url%.git}
+    ask_valid ref 'Git branch or release tag (short name)' '' valid_ref 'Use a valid short branch or tag.'
+    info 'Automatic detection requires a single identifiable hooks.py package.'
+    ask_valid name 'Frappe app package name' auto new_app_name \
+        'Use auto or a unique name with lowercase letters, digits and underscores.'
+    printf '\n  1. Public GitHub repository\n  2. Private GitHub repository (PAT)\n'
+    choose access 'Select repository access' 1 '^[12]$'
+    if [[ $PROFILE != 4 ]]; then
+        info 'Answer no to register the application in Bench without installing on the site.'
+        choose install 'Install on site? (y/n)' y '^[yn]$'
     fi
-    choose access 'Repository (1 public / 2 private GitHub PAT)' 1 '^[12]$'
-    if [[ $PROFILE != 4 ]]; then choose install 'Install on site? (y/n; n registers in Bench only)' y '^[yn]$'; fi
     URL[$id]=$url.git REF[$id]=$ref PRIVATE[$id]=$access ON_SITE[$id]=$install
     [[ $install != y ]] || ON_SITE[$id]=yes
     CUSTOM+=("$id") REQUESTED+=("$name")
 }
 collect() {
     local tz flag default=n
-    choose VERSION 'Frappe major (15 / 16)' 16 '^(15|16)$'
+    section 01 'Frappe version'
+    printf '\n  15. Frappe v15\n  16. Frappe v16\n'
+    choose VERSION 'Select Frappe version' 16 '^(15|16)$'
     set_versions "$VERSION" "$TARGET"
     standard_matrix
-    printf '%s\n' 'Profiles: 1 Standalone | 2 ERPNext | 3 ERPNext + HRMS | 4 Business Connect (v16 only) | 5 Custom selection'
-    choose PROFILE 'Installation profile' 1 '^[1-5]$'
+    section 02 'Installation profile'
+    printf '\n'
+    local i
+    for i in "${!PROFILE_NAMES[@]}"; do printf '  %d. %s\n' "$((i+1))" "${PROFILE_NAMES[i]}"; done
+    while :; do
+        choose PROFILE 'Select installation profile' 1 '^[1-5]$'
+        [[ $PROFILE != 4 || $VERSION == 16 ]] && break
+        printf 'Invalid selection. Business Connect requires Frappe v16.\n' >&2
+    done
+    section 03 'Application selection'
     profile_apps
     if [[ $PROFILE == 4 ]]; then
-        printf '%s\n' 'Configure the required Business Connect application.'
+        info 'Configure the required Business Connect application.'
         custom_app
     else
         while :; do
@@ -259,10 +382,9 @@ collect() {
             custom_app
         done
     fi
-    ask SITE 'Site FQDN (lowercase)'
-    valid_site "$SITE" || die 'Invalid FQDN; use a DNS name such as frappe.example.org.'
-    ask APP_USER 'New Linux application username' frappe
-    valid_user "$APP_USER" || die 'Invalid Linux application username.'
+    section 04 'Site and Linux account'
+    ask_valid SITE 'Site FQDN (lowercase)' '' valid_site 'Use a DNS name such as frappe.example.org.'
+    ask_valid APP_USER 'New Linux application username' frappe valid_user 'Use a valid non-root Linux username.'
     tz=Etc/UTC
     if [[ -f /etc/timezone && -r /etc/timezone ]]; then IFS= read -r tz </etc/timezone || tz=Etc/UTC; fi
     if [[ $tz == Etc/UTC && -L /etc/localtime ]]; then
@@ -270,55 +392,116 @@ collect() {
         tz=${tz#/usr/share/zoneinfo/}
     fi
     if ! valid_zone "$tz"; then tz=Etc/UTC; fi
-    ask TIMEZONE 'Server and site IANA timezone' "$tz"
-    valid_zone "$TIMEZONE" || die 'Invalid IANA timezone.'
-    choose DEPLOY 'Deployment (1 development/testing / 2 production)' 1 '^[12]$'
+    ask_valid TIMEZONE 'Server and site IANA timezone' "$tz" valid_zone 'Use an IANA timezone such as Etc/UTC.'
+    section 05 'Deployment environment'
+    printf '\n  1. Development / Testing\n  2. Production\n'
+    choose DEPLOY 'Select deployment environment' 1 '^[12]$'
     DEVELOPER=0
     if [[ $DEPLOY == 1 ]]; then
+        info 'Developer mode is intended for development only.'
         choose flag 'Enable Frappe developer mode? (y/n)' n '^[yn]$'
         [[ $flag != y ]] || DEVELOPER=1
     else default=y; fi
+    section 06 'Security configuration'
+    info 'UFW restricts incoming connections; existing SSH access is considered.'
     choose FIREWALL 'Configure UFW? (y/n)' "$default" '^[yn]$'
+    info 'Fail2ban can block repeated failed SSH logins.'
     choose BAN 'Configure Fail2ban for SSH? (y/n)' "$default" '^[yn]$'
-    choose TLS 'Web access (1 HTTP only / 2 public Let'\''s Encrypt HTTPS)' 1 '^[12]$'
+    section 07 'Web access configuration'
+    printf '\n  1. HTTP only\n  2. Public HTTPS (Let'\''s Encrypt)\n'
+    choose TLS 'Select web access' 1 '^[12]$'
     EMAIL='' PUBLIC_IP=''
     if [[ $TLS == 2 ]]; then
-        ask EMAIL 'Certificate registration email'
-        valid_email "$EMAIL" || die 'Invalid registration email.'
-        ask PUBLIC_IP 'Expected public IPv4 for the site (also required behind NAT)'
-        [[ $PUBLIC_IP =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die 'Invalid public IPv4 format.'
+        info 'Public HTTPS needs working public DNS and inbound TCP ports 80 and 443.'
+        ask_valid EMAIL 'Certificate registration email' '' valid_email 'Use a valid email address.'
+        ask_valid PUBLIC_IP 'Expected public IPv4 for the site (including NAT)' '' valid_public_ip_format \
+            'Use a dotted IPv4 address with octets from 0 to 255.'
     fi
-    printf 'Host capacity: %s CPU, %s MiB RAM, %s MiB active swap, %s MiB free on /.\n' \
-        "$CPU" "$((RAM_KIB/1024))" "$((SWAP_KIB/1024))" "$((DISK_KIB/1024))"
+    section 08 'Server resource configuration'
+    label 'Detected CPU cores' "$CPU"
+    label 'Detected RAM' "$((RAM_KIB/1024)) MiB"
+    label 'Disk free on /' "$((DISK_KIB/1024)) MiB"
+    label 'Active swap' "$((SWAP_KIB/1024)) MiB"
+    info 'Existing swap within 5% of the target is accepted without adding a file.'
     choose SWAP_GIB 'Swap target GiB (0 leaves allocation unchanged)' 4 '^([0-9]|1[0-6])$'
     choose WEB_WORKERS 'Gunicorn workers' "$WEB_DEFAULT" '^[1-8]$'
-    printf '%s\n' \
-        'Background workers process scheduled jobs, emails, reports, imports and other asynchronous tasks.' \
-        'Suggested starting points (not requirements): 1 per group for a lightweight server (~4 GB RAM),' \
-        '2 per group for a standard server (~8 GB), or 3 per group for higher workloads (~16 GB or more).' \
-        'There are two worker groups, so the total number of background worker processes is twice your selection.'
+    info 'Background workers run scheduled jobs, emails, reports and imports.'
+    say '      Start with 1 per group (~4 GB RAM), 2 (~8 GB), or 3 (~16 GB+).'
+    say '      Two groups run twice the selected number of asynchronous workers.'
     choose BACK_WORKERS 'Background workers per group' 1 '^[1-4]$'
 }
+summary_group() { say ''; say "$1"; say "${RULE:0:${#1}}"; }
 summary() {
-    local app mode=development
-    [[ $DEPLOY != 2 ]] || mode=production
-    printf '\nOSDuo %s plan: Ubuntu %s amd64 | Frappe v%s | profile %s (%s)\n' "$RELEASE" "$TARGET" "$VERSION" "$PROFILE" "$mode"
-    printf 'Python %s, Node %s, MariaDB %s (%s), Redis %s, Yarn %s, PDF %s\n' \
-        "$PYTHON_SERIES" "$NODE_MAJOR" "$DB_SERIES" "$DB_ORIGIN" "$REDIS_MAJOR" "$YARN_VERSION" "$PDF"
-    printf 'Site: %s; new Linux user: %s; timezone: %s; developer mode: %s\n' "$SITE" "$APP_USER" "$TIMEZONE" "$DEVELOPER"
-    worker_summary
-    printf 'Swap target: %s GiB; active on this host: %s MiB; UFW: %s; Fail2ban: %s; HTTPS: %s\n' \
-        "$SWAP_GIB" "$((SWAP_KIB/1024))" "$FIREWALL" "$BAN" "$([[ $TLS == 2 ]] && echo yes || echo no)"
-    printf '%s\n' 'Swap allocation: zero leaves it unchanged; existing swap at or within 5% below target is accepted.' \
-        'Below that tolerance, the installer offers to add only the deficit if filesystem and disk checks pass.'
-    printf '%s\n' "  frappe @ version-$VERSION [site]"
-    for app in "${APPS[@]}"; do printf '  %s @ %s [site]\n' "$app" "${REF[$app]}"; done
-    for app in "${CUSTOM[@]}"; do
-        printf '  custom %s @ %s [%s; site: %s]\n' "${REQUESTED[${app#custom-}]}" "${REF[$app]}" \
-            "$([[ ${PRIVATE[$app]} == 2 ]] && echo private || echo public)" "${ON_SITE[$app]}"
+    local view=${1:-plan} app mode='Development / Testing' swap_action access
+    local -a apps=("${APPS[@]}")
+    [[ $DEPLOY != 2 ]] || mode=Production
+    if [[ $view == final ]]; then apps=("${ORDER[@]}"); fi
+    summary_group Platform
+    label 'Installer release' "$RELEASE"
+    label 'Operating system' "Ubuntu $TARGET LTS"
+    label 'Architecture' amd64
+    label 'Frappe version' "$VERSION"
+    label 'Installation profile' "${PROFILE_NAMES[PROFILE-1]}"
+    label 'Deployment' "$mode"
+    summary_group 'Site configuration'
+    label 'Site domain' "$SITE"
+    label 'Linux application user' "$APP_USER"
+    label 'Timezone' "$TIMEZONE"
+    label 'Developer mode' "$([[ $DEVELOPER == 1 ]] && echo Enabled || echo Disabled)"
+    summary_group Applications
+    label 'Frappe Framework' "version-$VERSION (Site)"
+    for app in "${apps[@]}"; do
+        label "$(app_name "$app")" "${REF[$app]} ($([[ ${ON_SITE[$app]} == yes ]] && echo Site || echo 'Bench only'))"
     done
-    if [[ $TLS == 1 ]]; then printf '%s\n' 'HTTP sends credentials in cleartext; use an isolated network or an HTTPS reverse proxy.'; fi
-    printf '%s\n\n' 'Compatibility is targeted; deployment acceptance requires a clean VM test.'
+    if [[ $view == plan ]]; then
+        for app in "${CUSTOM[@]}"; do
+            access=$([[ ${PRIVATE[$app]} == 2 ]] && echo private || echo public)
+            label "Custom app: ${REQUESTED[${app#custom-}]}" "${REF[$app]}"
+            label '  Access / destination' "$access / $([[ ${ON_SITE[$app]} == yes ]] && echo Site || echo 'Bench only')"
+        done
+    fi
+    summary_group 'Runtime components'
+    label 'Python' "${INSTALLED_PYTHON:-$PYTHON_SERIES}"
+    label 'Node.js' "${INSTALLED_NODE:-$NODE_MAJOR}"
+    label 'MariaDB' "${INSTALLED_MARIADB:-$DB_SERIES} ($DB_ORIGIN)"
+    label 'Redis' "${INSTALLED_REDIS:-$REDIS_MAJOR}"
+    label 'Yarn' "$YARN_VERSION"
+    label 'PDF engine' "$PDF"
+    if [[ $view == final ]]; then
+        label 'uv' "$UV_VERSION"
+        label 'Bench CLI' "$BENCH_VERSION"
+    fi
+    summary_group 'Resource allocation'
+    label 'Detected CPU cores' "$CPU"
+    label 'Detected RAM' "$((RAM_KIB/1024)) MiB"
+    label 'Disk free at configuration' "$((DISK_KIB/1024)) MiB"
+    label 'Requested swap' "$((SWAP_GIB*1024)) MiB"
+    label 'Existing active swap' "$((SWAP_KIB/1024)) MiB"
+    if [[ $view == final ]]; then
+        label 'Active swap after setup' "$(($(active_swap_kib)/1024)) MiB"
+    else
+        if (( SWAP_GIB == 0 )); then swap_action='Leave allocation unchanged'
+        elif swap_acceptable "$SWAP_KIB" "$((SWAP_GIB*1024*1024))"; then swap_action='Keep existing (meets target or tolerance)'
+        else swap_action='Offer deficit only if safe'; fi
+        label 'Planned swap action' "$swap_action"
+    fi
+    worker_summary
+    summary_group 'Security and web access'
+    label 'UFW' "$([[ $FIREWALL == y ]] && echo Selected || echo 'Not configured by installer')"
+    label 'Fail2ban' "$([[ $BAN == y ]] && echo Selected || echo 'Not configured by installer')"
+    label 'Web access' "$([[ $TLS == 2 ]] && echo 'HTTPS (Let'\''s Encrypt)' || echo 'HTTP only')"
+    if [[ $TLS == 1 ]]; then
+        say 'WARN  HTTP is unencrypted. Use an isolated network or HTTPS reverse proxy.'
+    fi
+    if [[ $FIREWALL != y ]]; then say 'WARN  Ensure equivalent incoming network restrictions.'; fi
+    if [[ $view == plan ]]; then info 'Deployment acceptance requires a clean VM test.'; fi
+}
+installer_banner() {
+    say "$RULE"
+    style_line 36 ' OSDuo Frappe Installer'
+    say " Version $RELEASE | $OS_NAME $OS_VERSION $ARCH"
+    say "$RULE"
+    if [[ -n $1 ]]; then info "Planning target: Ubuntu $TARGET LTS amd64 (no changes)."; fi
 }
 
 occupied_ports() {
@@ -545,7 +728,8 @@ CONF
     install_qemu_agent "$virt"
     remove_package_policy
     host_cmd systemctl disable --now redis-server
-    start_qemu_agent "$virt"
+    pass 'Required system dependencies installed.'
+    if qemu_guest "$virt"; then start_qemu_agent "$virt"; else skip 'QEMU guest agent: not a KVM/QEMU guest.'; fi
 }
 
 swap_fstab_entries() {
@@ -591,6 +775,8 @@ allocate_swap() {
 prepare_swap() {
     local target=$((SWAP_GIB*1024*1024)) active deficit pagesize bytes accept
     active=$(active_swap_kib)
+    info "Requested swap: $((target/1024)) MiB"
+    info "Existing swap : $((active/1024)) MiB"
     if (( target == 0 )); then
         say "PASS  Swap allocation unchanged (target 0; existing $((active/1024)) MiB active)."
     elif swap_acceptable "$active" "$target"; then
@@ -602,6 +788,7 @@ prepare_swap() {
         # Round up to whole pages and include the swap header page.
         bytes=$(( ((deficit*1024+pagesize-1)/pagesize+1)*pagesize ))
         if swap_allocation_safe "$bytes"; then
+            info 'A supplemental file adds only the deficit; existing swap is kept.'
             choose accept 'Create persistent supplemental swap for the deficit? (y/n)' n '^[yn]$'
             if [[ $accept == y ]]; then allocate_swap "$bytes" "$target"; else
                 say 'SKIP  Supplement declined; existing swap allocation preserved.'
@@ -617,12 +804,14 @@ configure_timezone() {
     say "PASS  Server timezone configured: $TIMEZONE."
 }
 password_prompt() {
-    say "Set the Linux login password for user '$APP_USER'."
-    say 'This password is used for Linux authentication and authorized sudo operations. It is not the Frappe Administrator password or MariaDB password.'
+    say ''
+    info "Set the Linux login password for user '$APP_USER'."
+    say '      This password is for Linux login and authorized sudo operations.'
+    say '      It is not the Frappe Administrator password or MariaDB password.'
 }
 set_login_password() { passwd "$1" </dev/tty >/dev/tty 2>/dev/tty; }
 make_user() {
-    say "Creating Linux application account: $APP_USER"
+    info "Creating Linux application account: $APP_USER"
     host_cmd useradd -m -U -d "$APP_HOME" -s /bin/bash -G sudo -- "$APP_USER"
     chown "$APP_USER:$APP_USER" "$APP_HOME"
     chmod 0700 "$APP_HOME"
@@ -648,34 +837,61 @@ app_at() {
 bench() { app_at "$BENCH_DIR" "$APP_HOME/.local/bin/bench" "$@"; }
 quiet_bench() { bench "$@" </dev/null >/dev/null 2>&1; }
 install_runtimes() {
-    local node_base node_archive sha
+    local node_base node_archive sha version bin
     install -d -m 0755 -o root -g root "$RUNTIME" "$RUNTIME"/{bin,node,yarn}
+    info "Downloading Node.js $NODE_MAJOR and its published SHA-256 manifest."
     node_base=https://nodejs.org/dist/latest-v$NODE_MAJOR.x
-    fetch_https "$node_base/SHASUMS256.txt" -o "$TMP/node-sums"
+    host_cmd fetch_https "$node_base/SHASUMS256.txt" -o "$TMP/node-sums"
     node_archive=$(awk -v major="$NODE_MAJOR" '$2 ~ "^node-v"major"\\.[0-9]+\\.[0-9]+-linux-x64\\.tar\\.xz$" {print $2}' "$TMP/node-sums")
     [[ $node_archive =~ ^node-v${NODE_MAJOR}\.[0-9]+\.[0-9]+-linux-x64\.tar\.xz$ ]]
     sha=$(awk -v name="$node_archive" '$2==name {print $1}' "$TMP/node-sums")
     [[ $sha =~ ^[a-f0-9]{64}$ ]]
     local node_version=${node_archive#node-}
     node_version=${node_version%-linux-x64.tar.xz}
-    fetch_https "https://nodejs.org/dist/$node_version/$node_archive" -o "$TMP/node.txz"
+    host_cmd fetch_https "https://nodejs.org/dist/$node_version/$node_archive" -o "$TMP/node.txz"
     printf '%s  %s\n' "$sha" "$TMP/node.txz" | host_cmd sha256sum -c -
-    fetch_https "https://registry.npmjs.org/yarn/-/yarn-$YARN_VERSION.tgz" -o "$TMP/yarn.tgz"
-    printf '%s  %s\n' "$YARN_SHA" "$TMP/yarn.tgz" | host_cmd sha512sum -c -
-    fetch_https "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz" -o "$TMP/uv.tgz"
-    printf '%s  %s\n' "$UV_SHA" "$TMP/uv.tgz" | host_cmd sha256sum -c -
-    (umask 022; tar --no-same-owner --no-same-permissions -xJf "$TMP/node.txz" --strip-components=1 -C "$RUNTIME/node")
-    (umask 022; tar --no-same-owner --no-same-permissions -xzf "$TMP/yarn.tgz" --strip-components=1 -C "$RUNTIME/yarn")
-    (umask 022; tar --no-same-owner --no-same-permissions -xzf "$TMP/uv.tgz" --strip-components=1 -C "$RUNTIME/bin")
-    local bin
+    pass 'Node.js archive integrity verified.'
+    info 'Installing Node.js.'
+    (umask 022; host_cmd tar --no-same-owner --no-same-permissions -xJf "$TMP/node.txz" --strip-components=1 -C "$RUNTIME/node")
     for bin in node npm npx; do ln -s "../node/bin/$bin" "$RUNTIME/bin/$bin"; done
+    version=$(app_at "$APP_HOME" node --version)
+    [[ $version == "$node_version" ]] || die 'Installed Node.js version does not match the verified archive.'
+    INSTALLED_NODE=$version
+    pass "Node.js $version installed."
+
+    info "Downloading and installing Yarn $YARN_VERSION."
+    host_cmd fetch_https "https://registry.npmjs.org/yarn/-/yarn-$YARN_VERSION.tgz" -o "$TMP/yarn.tgz"
+    printf '%s  %s\n' "$YARN_SHA" "$TMP/yarn.tgz" | host_cmd sha512sum -c -
+    (umask 022; host_cmd tar --no-same-owner --no-same-permissions -xzf "$TMP/yarn.tgz" --strip-components=1 -C "$RUNTIME/yarn")
     ln -s ../yarn/bin/yarn.js "$RUNTIME/bin/yarn"
-    app_at "$APP_HOME" uv python install "$PYTHON_SERIES" >> "$LOG" 2>&1
+    version=$(app_at "$APP_HOME" yarn --version)
+    [[ $version == "$YARN_VERSION" ]] || die 'Installed Yarn version is unexpected.'
+    pass "Yarn $version installed and verified."
+
+    info "Downloading and installing uv $UV_VERSION."
+    host_cmd fetch_https "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz" -o "$TMP/uv.tgz"
+    printf '%s  %s\n' "$UV_SHA" "$TMP/uv.tgz" | host_cmd sha256sum -c -
+    (umask 022; host_cmd tar --no-same-owner --no-same-permissions -xzf "$TMP/uv.tgz" --strip-components=1 -C "$RUNTIME/bin")
+    version=$(app_at "$APP_HOME" uv --version)
+    [[ $version == "uv $UV_VERSION" || $version == "uv $UV_VERSION "* ]] || die 'Installed uv version is unexpected.'
+    pass "uv $UV_VERSION installed and verified."
+
+    info "Installing managed Python $PYTHON_SERIES."
+    host_cmd app_at "$APP_HOME" uv python install "$PYTHON_SERIES"
     APP_PYTHON=$(app_at "$APP_HOME" uv python find --managed-python --no-python-downloads "$PYTHON_SERIES")
     [[ $APP_PYTHON == "$APP_HOME/"* ]]
     app_at "$APP_HOME" test -x "$APP_PYTHON"
-    app_at "$APP_HOME" uv tool install --python "$APP_PYTHON" --with packaging "frappe-bench==$BENCH_VERSION" >> "$LOG" 2>&1
+    version=$(app_at "$APP_HOME" "$APP_PYTHON" --version)
+    [[ $version == "Python $PYTHON_SERIES."* ]] || die 'Installed managed Python version is unexpected.'
+    INSTALLED_PYTHON=${version#Python }
+    pass "Managed $version installed and verified."
+
+    info "Installing Frappe Bench CLI $BENCH_VERSION."
+    host_cmd app_at "$APP_HOME" uv tool install --python "$APP_PYTHON" --with packaging "frappe-bench==$BENCH_VERSION"
+    version=$(app_at "$APP_HOME" "$APP_HOME/.local/bin/bench" --version)
+    [[ $version == "$BENCH_VERSION" ]] || die 'Installed Bench CLI version is unexpected.'
     host_cmd runuser -l "$APP_USER" -c 'command -v bench && bench --version'
+    pass "Frappe Bench CLI $version installed and available at login."
 }
 
 # Git sends only a matching HTTPS credential request to this read-only helper.
@@ -707,10 +923,14 @@ write_git_credential() {
 }
 collect_git_credential() {
     local repo=$1 login
-    ask login 'GitHub username for this private repository'
-    [[ $login =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die 'Invalid GitHub username.'
-    read_hidden GITHUB_PAT 'GitHub PAT (Contents read access)'
-    [[ $GITHUB_PAT =~ ^[A-Za-z0-9_]{20,255}$ ]] || die 'Invalid GitHub PAT format.'
+    choose login 'GitHub username for this private repository' '' '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+    info 'Use a GitHub personal access token with Contents read access.'
+    while :; do
+        read_hidden GITHUB_PAT 'GitHub PAT (hidden)'
+        [[ $GITHUB_PAT =~ ^[A-Za-z0-9_]{20,255}$ ]] && break
+        unset GITHUB_PAT
+        printf 'Invalid GitHub PAT format.\n' >&2
+    done
     write_git_credential "$repo" "$login"
     unset GITHUB_PAT
     chown "$APP_USER:$APP_USER" "$TMP/github.credential"
@@ -799,6 +1019,8 @@ PY
 }
 stage_repo() {
     local id=$1 expected=$2 dir=$3 helper='' info revision got
+    if [[ $id == custom-* ]]; then info "Verifying custom repository $(( ${id#custom-} + 1 )) (URL hidden)."
+    else info "Verifying $(app_name "$id") repository."; fi
     if [[ ${PRIVATE[$id]} == 2 ]]; then
         collect_git_credential "${URL[$id]#https://github.com/}"
         helper=$TMP/git-credential-osduo
@@ -817,6 +1039,7 @@ stage_repo() {
     [[ $info == "$FOUND_APP" ]] || FOUND_DEP=${info#* }
     valid_app "$FOUND_APP" || die 'Invalid application package detected.'
     REV[$FOUND_APP]=$revision
+    pass "Verified $(app_name "$FOUND_APP") at ${revision:0:12}."
 }
 visit() {
     local app=$1 dependency
@@ -861,7 +1084,7 @@ prepare_app_repos() {
     rm -- "$TMP/git-credential-osduo"
     [[ ! -e $TMP/github.credential ]] || die 'Temporary Git credential still exists.'
     resolve_apps
-    say "PASS  Verified repository refs and resolved app order: frappe ${ORDER[*]}"
+    pass 'Repository references and application dependency order verified.'
 }
 
 write_mariadb_config() {
@@ -884,12 +1107,105 @@ db_parameter() {
         socket) [[ $value == /* && -S $value ]] ;;
         exact) [[ $value == "$expected" ]] ;;
     esac && {
-        if [[ $match == socket ]]; then DB_SOCKET=$value; fi
+        case $match in
+            socket) DB_SOCKET=$value ;;
+            series) INSTALLED_MARIADB=$value ;;
+        esac
         say "PASS  MariaDB $label: $value."
         return 0
     }
     say "FAIL  MariaDB $label: expected $expected; actual ${value:-<empty>}."
     return 1
+}
+root_auth_methods() {
+    # MariaDB 10.11 and 11.8: auth_or, when present, is the effective list.
+    # Entries without a plugin inherit the top-level method. Only emit verdicts.
+    db_root --raw -e "SELECT Priv FROM mysql.global_priv WHERE User='root' AND Host='localhost'" 2>/dev/null |
+        /usr/bin/python3 -c '
+import json, sys
+
+def unique_keys(pairs):
+    result = {}
+    for key, val in pairs:
+        if key in result:
+            raise ValueError()
+        result[key] = val
+    return result
+
+try:
+    record = json.load(sys.stdin, object_pairs_hook=unique_keys)
+    branches = record.get("auth_or", [{}])
+    if not isinstance(branches, list) or not branches:
+        raise ValueError()
+    socket = False
+    safe = True
+    for branch in branches:
+        if not isinstance(branch, dict):
+            raise ValueError()
+        method = branch if "plugin" in branch else record
+        plugin = method["plugin"]
+        auth = method.get("authentication_string", "")
+        if not isinstance(plugin, str) or not isinstance(auth, str):
+            raise ValueError()
+        socket |= plugin == "unix_socket"
+        safe &= plugin == "unix_socket" or (plugin == "mysql_native_password" and auth == "invalid")
+    print("yes" if socket else "no", "yes" if safe else "no")
+except (ValueError, AttributeError, TypeError, KeyError):
+    sys.exit(1)
+' 2>/dev/null
+}
+unprivileged_root_probe() {
+    local uid output rc
+    local denied="^ERROR (1698|1045) \\(28000\\): Access denied for user 'root'@'localhost'( \\(using password: NO\\))?$"
+    if ! uid=$(id -u nobody 2>/dev/null) || [[ ! $uid =~ ^[1-9][0-9]*$ ]]; then
+        say 'FAIL  Unprivileged root authentication test account is unavailable.'
+        return 1
+    fi
+    if output=$(mariadb_socket nobody -e 'SELECT CURRENT_USER()' </dev/null 2>&1); then
+        say 'FAIL  Unprivileged account unexpectedly connected as MariaDB root.'
+        return 1
+    else
+        rc=$?
+    fi
+    if [[ $rc == 1 && $output =~ $denied ]]; then
+        say 'PASS  Unprivileged root authentication rejected by MariaDB.'
+    else
+        say "FAIL  Unprivileged root probe did not reach a MariaDB authentication rejection (exit $rc)."
+        say 'INFO  Check the unprivileged account, socket permissions and service health.'
+        return 1
+    fi
+}
+validate_root_authentication() {
+    local effective methods method_socket method_safe failed=0
+    if ! is_os_root; then
+        say 'FAIL  MariaDB root authentication validation requires effective OS root.'
+        return 1
+    fi
+    if ! effective=$(db_root -e 'SELECT CURRENT_USER()' </dev/null 2>/dev/null); then
+        say 'FAIL  MariaDB root socket connection without credentials failed.'
+        return 1
+    fi
+    say 'PASS  MariaDB root socket connection without credentials.'
+    if [[ $effective != root@localhost ]]; then
+        say 'FAIL  MariaDB effective identity is not root@localhost.'
+        return 1
+    fi
+    say 'PASS  MariaDB effective identity: root@localhost.'
+    db_parameter 'Unix socket authentication plugin status' \
+        "SELECT PLUGIN_STATUS FROM information_schema.PLUGINS WHERE PLUGIN_NAME='unix_socket'" ACTIVE ||
+        failed=1
+    if methods=$(root_auth_methods); then
+        read -r method_socket method_safe <<< "$methods"
+        if [[ $method_socket == yes ]]; then say 'PASS  Root account supports Unix socket authentication.'
+        else say 'FAIL  Root account does not support Unix socket authentication.'; failed=1; fi
+        if [[ $method_safe == yes ]]; then say 'PASS  Root password authentication disabled.'
+        else say 'FAIL  Root account has a usable or unsupported authentication alternative.'; failed=1; fi
+    else
+        say 'FAIL  Could not validate structured MariaDB root authentication metadata.'
+        failed=1
+    fi
+    unprivileged_root_probe || failed=1
+    (( failed == 0 ))
 }
 validate_database() {
     local failed=0
@@ -899,12 +1215,12 @@ validate_database() {
     db_parameter 'character set' 'SELECT @@character_set_server' utf8mb4 || failed=1
     db_parameter 'collation' 'SELECT @@collation_server' utf8mb4_unicode_ci || failed=1
     db_parameter 'local_infile' "SELECT IF(@@local_infile, 'ON', 'OFF')" OFF || failed=1
-    db_parameter 'Unix socket' 'SELECT @@socket' 'an absolute path to an available Unix socket' socket || failed=1
-    # The no-defaults Unix socket connection must actually authenticate the OS root
-    # user, not merely find unix_socket listed as an alternative login plugin.
-    db_parameter 'root Unix socket authentication' \
-        "SELECT CONCAT(CURRENT_USER(), ' / OS user ', COALESCE(NULLIF(@@external_user,''), '<none>'))" \
-        'root@localhost / OS user root' || failed=1
+    if db_parameter 'Unix socket' 'SELECT @@socket' 'an absolute path to an available Unix socket' socket; then
+        validate_root_authentication || failed=1
+    else
+        say 'SKIP  MariaDB root authentication probes: no verified socket.'
+        failed=1
+    fi
     if [[ ${1-} == before-site ]]; then
         db_parameter 'non-system database count' \
             "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name NOT IN ('mysql','information_schema','performance_schema','sys')" \
@@ -922,11 +1238,14 @@ configure_database() {
 }
 init_bench() {
     local rev
+    info "Verifying Frappe Framework version-$VERSION repository."
     rev=$(remote_revision '' https://github.com/frappe/frappe.git "version-$VERSION") ||
         die 'The Frappe release branch is not accessible.'
-    app_at "$APP_HOME" "$APP_HOME/.local/bin/bench" init --no-backups --skip-assets \
+    pass "Frappe Framework reference verified at ${rev:0:12}."
+    info 'Initializing Bench. Detailed output is in the restricted log.'
+    host_cmd app_at "$APP_HOME" "$APP_HOME/.local/bin/bench" init --no-backups --skip-assets \
         --frappe-path https://github.com/frappe/frappe.git --frappe-branch "version-$VERSION" \
-        --python "$APP_PYTHON" "$BENCH_DIR" </dev/null >> "$LOG" 2>&1
+        --python "$APP_PYTHON" "$BENCH_DIR" </dev/null
     SITE_DIR=$BENCH_DIR/sites/$SITE
     [[ -x $BENCH_DIR/env/bin/python && -x $BENCH_DIR/env/bin/gunicorn ]]
     [[ $(app_at "$BENCH_DIR/apps/frappe" git rev-parse HEAD) == "$rev" ]] ||
@@ -951,6 +1270,7 @@ t.write_text(json.dumps(c, indent=2) + "\n")
 t.chmod(0o600)
 t.replace(p)
 PY
+    pass 'Bench initialized and checked against the verified Frappe revision.'
 }
 
 supervisor_program() {
@@ -1163,7 +1483,7 @@ install_apps() {
     local -a installed=(frappe)
     check_app_constraints || die 'Selected refs do not satisfy declared application constraints.'
     for app in "${ORDER[@]}"; do
-        say "Registering $app in Bench."
+        info "Preparing $(app_name "$app") in Bench."
         app_at "$BENCH_DIR" mv -T -- "${APP_SOURCE[$app]}" "$BENCH_DIR/apps/$app"
         quiet_bench setup requirements "$app" || die "Bench dependency setup failed for $app."
         app_at "$BENCH_DIR" grep -Fxq "$app" sites/apps.txt || die "Bench did not register $app."
@@ -1171,16 +1491,22 @@ install_apps() {
             'import importlib.util,sys; assert importlib.util.find_spec(sys.argv[1])' "$app" >/dev/null 2>&1 ||
             die "Python package $app is not importable in Bench."
         if [[ ${ON_SITE[$app]} == yes ]]; then
+            info "Installing $(app_name "$app") on the site."
             quiet_bench --site "$SITE" install-app "$app" || die "Site installation failed for $app."
             installed+=("$app")
             site_check "${installed[@]}" || die "The site does not report $app installed."
+            pass "$(app_name "$app") installed on the site."
+        else
+            pass "$(app_name "$app") registered in Bench only."
         fi
     done
     app_at "$APP_HOME" rmdir "$IMPORTS"
     app_at "$BENCH_DIR" uv pip check --python "$BENCH_DIR/env/bin/python" >/dev/null 2>&1 ||
         die 'Installed Python dependencies are inconsistent; review the selected app requirements.'
     quiet_bench use "$SITE"
+    info 'Compiling Frappe and application assets.'
     quiet_bench build --force || die 'Bench asset build failed.'
+    info 'Migrating the site and checking the build output.'
     quiet_bench --site "$SITE" migrate || die 'Bench migration failed.'
     quiet_bench --site "$SITE" clear-cache
     quiet_bench --site "$SITE" clear-website-cache
@@ -1191,6 +1517,7 @@ install_apps() {
     [[ $expected == sites/assets/frappe/dist/* && $expected =~ ^sites/assets/[A-Za-z0-9_./-]+$ ]] ||
         die 'The asset build did not produce a Frappe CSS bundle.'
     ASSET_PATH=${expected#sites}
+    pass 'Asset compilation and site migration verified.'
 }
 
 configure_site() {
@@ -1361,18 +1688,20 @@ configure_firewall() {
             [[ $TLS != 2 ]] || host_cmd ufw allow 443/tcp comment 'Frappe HTTPS'
             host_cmd ufw --force enable
         elif [[ $state == 'Status: active'* ]]; then
-            say 'Existing active UFW: preserving all SSH rules and policies.'
+            info 'Existing active UFW: preserving all SSH rules and policies.'
             host_cmd ufw allow 80/tcp comment 'Frappe HTTP'
             [[ $TLS != 2 ]] || host_cmd ufw allow 443/tcp comment 'Frappe HTTPS'
             warn 'Review existing firewall rule order and verify SSH/web reachability from another session.'
         else die 'Could not determine UFW state.'; fi
-    fi
+        validate_firewall || die 'UFW did not report active after configuration.'
+        pass 'UFW is active; web rules configured.'
+    else skip 'UFW was not selected.'; fi
     if [[ $BAN == y ]]; then
         install -d -m 0755 /etc/fail2ban/jail.d
         local comma_ports
         comma_ports=$(paste -sd, <<< "$SSH_PORTS")
         if [[ -z $comma_ports ]]; then
-            warn 'Fail2ban SSH jail skipped: no SSH listener was found.'
+            skip 'Fail2ban SSH jail: no SSH listener was found.'
         else
             {
                 cat <<CONF
@@ -1393,8 +1722,10 @@ CONF
             host_cmd fail2ban-client -t
             host_cmd systemctl enable fail2ban
             host_cmd systemctl restart fail2ban
+            host_cmd fail2ban-client status sshd || die 'Fail2ban did not report an active SSH jail.'
+            pass 'Fail2ban SSH jail is active.'
         fi
-    fi
+    else skip 'Fail2ban was not selected.'; fi
 }
 
 nginx_headers() {
@@ -1677,11 +2008,13 @@ validate_revisions() {
     done
 }
 validate_redis() {
-    local port=$1 info protected
+    local port=$1 info protected version
     redis_ready "$port" || return 1
     info=$(redis-cli -p "$port" --raw INFO server) || return 1
     protected=$(redis-cli -p "$port" --raw CONFIG GET protected-mode) || return 1
-    [[ $info == *"redis_version:$REDIS_MAJOR."* && $protected == $'protected-mode\nyes' ]]
+    version=$(awk -F: '$1=="redis_version" { sub(/\r$/, "", $2); print $2 }' <<< "$info")
+    [[ $version == "$REDIS_MAJOR."* && $protected == $'protected-mode\nyes' ]] || return 1
+    INSTALLED_REDIS=$version
 }
 validate_supervisor() {
     local status
@@ -1791,7 +2124,6 @@ cpu_sample() {
 finish_validation() {
     local scheme=http report
     [[ $TLS != 2 ]] || scheme=https
-    phase 'Consolidated installation validation'
     check 'Python, Node.js, Yarn, Bench and uv versions' validate_versions
     check 'Bench on PATH after a fresh login' host_cmd runuser -l "$APP_USER" -c 'command -v bench && bench --version'
     check 'Application revisions, refs and clean Git remotes' validate_revisions
@@ -1819,17 +2151,23 @@ finish_validation() {
         warn 'Installer did not configure UFW; ensure equivalent network restrictions.'
     fi
     check 'Temporary credential artifacts and package service policy removed' temporary_clean
-    say '      Actual listeners, filesystem and memory use:'
+    info 'Recording listeners, load and memory/disk details in the restricted log.'
     for report in 'ss -lnt' 'getconf _NPROCESSORS_ONLN' 'uptime' 'df -h / /home /var' 'free -h' 'swapon --show'; do
-        bash -c "$report" | tee -a "$LOG"
+        host_cmd bash -c "$report"
     done
-    cpu_sample | tee -a "$LOG"
-    say 'MANUAL  Browser login and authenticated realtime; PDF rendering; private attachment access as an authorized user.'
-    say 'MANUAL  Reboot persistence, remote SSH/firewall reachability and browser trust from an external client.'
-    worker_summary
-    say "Report: $FAILURES failed, $WARNINGS warning(s). Restricted log: $LOG"
+    host_cmd cpu_sample
+    heading 'Final installation report'
+    summary final
+    summary_group 'Validation outcome'
+    label 'Failed checks' "$FAILURES"
+    label 'Execution warnings' "$WARNINGS"
+    label 'Restricted installation log' "$LOG"
+    info 'Manual checks: browser login, authenticated realtime, PDF and attachments.'
+    info 'Also verify reboot persistence, firewall reachability and client TLS trust.'
     (( FAILURES == 0 )) || die 'One or more acceptance checks failed.'
-    say "Installation checks passed. Open $scheme://$SITE; sign in as Administrator."
+    pass 'Installation checks passed.'
+    label 'Sign-in URL' "$scheme://$SITE"
+    label 'Frappe account' Administrator
 }
 temporary_clean() {
     [[ -z $DB_ADMIN && ! -e $TMP/maria.cnf && ! -e $TMP/github.credential && ! -e $TMP/git-credential-osduo &&
@@ -1857,8 +2195,80 @@ Planning does not request passwords, make network calls, install packages, or ch
 Only run a real installation on a clean VM/server. This is not an upgrade or repair tool.
 HELP
 }
+confirm_and_lock() {
+    local confirmation
+    preflight
+    info 'Only proceed if this is a clean dedicated server and you trust the apps.'
+    ask confirmation 'Type INSTALL to proceed (Enter cancels)'
+    [[ $confirmation == INSTALL ]] || { skip 'Cancelled; no installation changes made.'; exit 0; }
+    info 'Set the Frappe web Administrator password, not the Linux login password.'
+    get_password ADMIN_PASSWORD 'Frappe Administrator password (hidden)'
+    exec 9>/run/osduo-frappe.lock
+    flock -n 9 || die 'Another OSDuo installation is running.'
+    preflight
+    start_log
+    printf '%s\n%s\n' "$STEP" "$RULE" >> "$LOG"
+    pass 'Clean host preflight completed under the installer lock.'
+}
+execute_installation() {
+    stage 1
+    info 'Checking for existing services, installations and port conflicts.'
+    confirm_and_lock
+    stage 2
+    info 'Installing system packages from verified APT sources.'
+    package_setup
+    if [[ $TLS == 2 ]]; then
+        info 'Checking public DNS prerequisites early.'
+        validate_dns || die 'Set the expected public A record and remove unreachable AAAA records.'
+        pass 'Public DNS prerequisites verified.'
+    else skip 'Public DNS check: HTTPS was not selected.'; fi
+    stage 3
+    prepare_swap
+    stage 4
+    configure_timezone
+    stage 5
+    make_user
+    stage 6
+    install_runtimes
+    stage 7
+    prepare_app_repos
+    stage 8
+    info 'Configuring MariaDB and validating local root authentication.'
+    configure_database
+    stage 9
+    init_bench
+    stage 10
+    info 'Starting Bench-managed Redis before any site initialization.'
+    start_redis
+    pass 'Redis cache and queue both respond.'
+    info 'Creating and verifying the MariaDB database and Frappe site.'
+    create_database
+    bootstrap_site
+    configure_site "http://$SITE" || die 'Could not set initial site configuration.'
+    pass 'Frappe site created and initial configuration applied.'
+    stage 11
+    install_apps
+    stage 12
+    info 'Setting Nginx filesystem access and starting Supervisor app processes.'
+    configure_permissions
+    start_application_services
+    retry 30 2 direct_ping || die 'Gunicorn never returned a Frappe ping on loopback.'
+    pass 'Gunicorn responds on loopback under Supervisor.'
+    stage 13
+    configure_firewall
+    info 'Validating and activating the Nginx HTTP virtual host.'
+    start_nginx
+    retry 15 2 api_ping http || die 'HTTP did not return a Frappe ping through Nginx.'
+    pass 'Nginx HTTP health check responded.'
+    if [[ $TLS == 2 ]]; then
+        info 'Provisioning public HTTPS and checking certificate renewal.'
+        provision_https
+    else skip 'Public HTTPS was not selected.'; fi
+    stage 14
+    finish_validation
+}
 main() {
-    local plan=no override='' confirmation
+    local plan=no override=''
     case ${1-} in
         --help|-h) [[ $# == 1 ]] || die 'Unexpected arguments.'; usage; return ;;
         --version) [[ $# == 1 ]] || die 'Unexpected arguments.'; say "$RELEASE"; return ;;
@@ -1877,7 +2287,7 @@ main() {
             die "Detected $OS_ID $OS_VERSION $ARCH. Ubuntu Server 24.04/26.04 LTS amd64 is required; use --plan --target to preview."
     fi
     if [[ $plan == no ]]; then
-        (( EUID == 0 )) || die 'Run the installer with sudo on the target server.'
+        is_os_root || die 'Run the installer with sudo on the target server.'
         [[ -t 0 && -t 1 && -t 2 ]] || die 'Installation requires an interactive terminal; do not pipe the script into Bash.'
         trap cleanup EXIT
         trap 'exit 130' INT
@@ -1885,60 +2295,14 @@ main() {
         trap 'exit 129' HUP
         trap 'say "FAIL  $STEP, near installer line $LINENO. See the restricted log if available."' ERR
     fi
+    terminal_style
+    installer_banner "$override"
     resources
     collect
+    section 09 'Installation configuration summary'
     summary
     [[ $plan != yes ]] || return 0
-    phase 'Read-only host preflight'
-    preflight
-    ask confirmation 'Type INSTALL to confirm this is a clean dedicated server, and you trust the selected app code'
-    [[ $confirmation == INSTALL ]] || { say 'Cancelled; no installation changes made.'; return 0; }
-    get_password ADMIN_PASSWORD 'Frappe Administrator password'
-    exec 9>/run/osduo-frappe.lock
-    flock -n 9 || die 'Another OSDuo installation is running.'
-    preflight
-    start_log
-    phase 'Signed APT packages and release-specific compatibility'
-    package_setup
-    if [[ $TLS == 2 ]]; then
-        phase 'Read-only public DNS check'
-        validate_dns || die 'Set the expected public A record and remove any unreachable AAAA records before provisioning HTTPS.'
-    fi
-    phase 'Swap configuration'
-    prepare_swap
-    phase 'Server timezone configuration'
-    configure_timezone
-    phase 'Linux application account configuration'
-    make_user
-    phase 'Isolated verified Node.js, Yarn, uv and managed Python'
-    install_runtimes
-    phase 'GitHub refs, application identity and dependencies'
-    prepare_app_repos
-    phase 'MariaDB configuration and Frappe Bench initialization'
-    configure_database
-    init_bench
-    phase 'Start Bench-managed Redis before site or app initialization'
-    start_redis
-    phase 'Create MariaDB database and bootstrap Frappe site'
-    create_database
-    bootstrap_site
-    configure_site "http://$SITE" || die 'Could not set initial site configuration.'
-    phase 'Install apps, build assets and migrate'
-    install_apps
-    phase 'Configure least-privilege Nginx permissions and Supervisor processes'
-    configure_permissions
-    start_application_services
-    retry 30 2 direct_ping || die 'Gunicorn never returned a Frappe ping on loopback.'
-    phase 'Firewall and SSH ban policy'
-    configure_firewall
-    phase 'Nginx HTTP virtual host'
-    start_nginx
-    retry 15 2 api_ping http || die 'HTTP did not return a Frappe ping through Nginx.'
-    if [[ $TLS == 2 ]]; then
-        phase 'Public DNS, Let'\''s Encrypt HTTPS and renewal'
-        provision_https
-    fi
-    finish_validation
+    execute_installation
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

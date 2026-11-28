@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.0-rc.3 — T01 Attempt 3 pending
+
+- Replace the `@@external_user` requirement with credential-free Unix socket login, effective identity, plugin and `mysql.global_priv` checks, plus a timed unprivileged rejection probe. Accept the distribution's disabled native-password fallback without changing the root account.
+- Add nine configuration sections, vertically listed choices, field-specific retries, aligned summaries, 14 execution stages and TTY-only status colours. Plans and logs do not echo secrets or private GitHub repository URLs.
+- Show progress through runtime downloads and checksums, installed runtime versions, verified repositories, Bench, individual applications, assets and services.
+- Record T01 Attempt 2 as failed at the root authentication check, with the RC.2 fixes that passed on the VM.
+
 ## v1.0.0-rc.2 — development checks passed; VM retest pending
 
 - Fix the T01 MariaDB startup blocker: write the server drop-in as `root:root` `0644`, verify readability as `mysql`, and report each required runtime parameter separately. Keep `utf8mb4_unicode_ci`, localhost binding, `local_infile=OFF`, and Unix socket root authentication mandatory.

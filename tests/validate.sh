@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # No privilege, package installation, real credentials or live installation.
-# Subshells isolate fixture state; Nginx strings are literal; mocks are called indirectly.
-# shellcheck disable=SC2030,SC2031,SC2016,SC2329
+# Subshells isolate fixture state; Nginx strings are literal; mocks and fixture
+# variables are consumed by the dynamically sourced installer, linted separately.
+# shellcheck disable=SC2030,SC2031,SC2016,SC2034,SC1091,SC2329
 set -Eeuo pipefail
 umask 077
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -16,6 +17,13 @@ pass() { printf 'PASS: %s\n' "$*"; }
 expect() { if ! "$@"; then fail "Expectation failed: ${FUNCNAME[1]} line ${BASH_LINENO[0]}"; fi; }
 reject() { if "$@"; then fail "Unexpected success: ${FUNCNAME[1]} line ${BASH_LINENO[0]}"; fi; }
 has() { grep -Fq -- "$2" "$1"; }
+row() {
+    awk -v key="$2" -v expected="$3" '
+        { line=$0; sub(/^ +/, "", line); sub(/ +: /, "\t", line);
+          if (line==key "\t" expected) match_found=1 }
+        END { exit !match_found }
+    ' "$1"
+}
 # Check the ownership requested by real writers. Non-root test runs cannot chown
 # to root, so leave the fixture owned by the caller after checking the arguments.
 mock_root_owner() {
@@ -27,7 +35,8 @@ mock_root_owner() {
 
 bash -n "$INSTALLER"
 bash -n "$ROOT/tests/validate.sh"
-"${SHELLCHECK:-shellcheck}" "$INSTALLER" "$ROOT/tests/validate.sh"
+"${SHELLCHECK:-shellcheck}" "$INSTALLER"
+"${SHELLCHECK:-shellcheck}" "$ROOT/tests/validate.sh"
 pass 'Bash syntax and ShellCheck'
 
 python3 - "$INSTALLER" <<'PY'
@@ -93,6 +102,7 @@ pass 'Inputs, OS and runtime selection'
 (
     # shellcheck source=install.sh
     source "$INSTALLER"
+    declare -A DEP ON_SITE
     VERSION=16
     standard_matrix
     add_standard india_compliance
@@ -138,13 +148,14 @@ n
 2
 1
 IN
-has "$WORK/plan" 'frappe @ version-15 [site]'
-has "$WORK/plan" 'developer mode: 1'
+row "$WORK/plan" 'Frappe Framework' 'version-15 (Site)'
+row "$WORK/plan" 'Developer mode' Enabled
 has "$WORK/prompts" 'Background workers per group [1]:'
-has "$WORK/plan" 'scheduled jobs, emails, reports, imports'
-has "$WORK/plan" 'total background worker processes: 2; scheduler processes: 1'
-has "$WORK/plan" 'within 5% below target'
-reject has "$WORK/plan" 'erpnext @'
+has "$WORK/plan" 'scheduled jobs, emails, reports and imports'
+row "$WORK/plan" 'Total background worker processes' 2
+row "$WORK/plan" 'Scheduler processes' 1
+has "$WORK/plan" 'within 5% of the target'
+reject row "$WORK/plan" ERPNext 'version-15 (Site)'
 reject has "$WORK/prompts" 'password'
 
 plan 26.04 <<'IN'
@@ -167,12 +178,18 @@ admin@example.org
 2
 1
 IN
-has "$WORK/plan" 'crm @ main [site]'
-has "$WORK/plan" 'custom auto @ v1.2.3 [private; site: yes]'
-has "$WORK/plan" 'UFW: y; Fail2ban: y; HTTPS: yes'
-reject has "$WORK/plan" 'erpnext @'
+row "$WORK/plan" 'Frappe CRM' 'main (Site)'
+row "$WORK/plan" 'Custom app: auto' v1.2.3
+row "$WORK/plan" 'Access / destination' 'private / Site'
+row "$WORK/plan" UFW Selected
+row "$WORK/plan" Fail2ban Selected
+row "$WORK/plan" 'Web access' "HTTPS (Let's Encrypt)"
+reject row "$WORK/plan" ERPNext 'version-16 (Site)'
 reject has "$WORK/plan" 'example-business'
-reject has "$WORK/prompts" 'GitHub PAT (Contents'
+reject has "$WORK/prompts" 'GitHub PAT (hidden)'
+reject has "$WORK/prompts" 'Install on site?'
+reject has "$WORK/prompts" 'Enable Frappe developer mode'
+has "$WORK/prompts" 'Certificate registration email'
 
 plan 24.04 <<'IN'
 16
@@ -202,11 +219,12 @@ n
 2
 1
 IN
-has "$WORK/plan" 'erpnext @ version-16 [site]'
-has "$WORK/plan" 'hrms @ version-16 [site]'
-has "$WORK/plan" 'custom example_app @ release/v1 [public; site: n]'
-has "$WORK/plan" 'custom another_app @ main [public; site: yes]'
-if plan 24.04 <<'IN'
+row "$WORK/plan" ERPNext 'version-16 (Site)'
+row "$WORK/plan" 'Frappe HRMS' 'version-16 (Site)'
+row "$WORK/plan" 'Custom app: example_app' release/v1
+row "$WORK/plan" 'Access / destination' 'public / Bench only'
+row "$WORK/plan" 'Custom app: another_app' main
+plan 24.04 <<'IN'
 16
 1
 y
@@ -217,14 +235,220 @@ example_app
 y
 y
 https://github.com/EXAMPLE-ORG/example-app.git
+https://github.com/example-org/replacement.git
+main
+replacement_app
+1
+y
+n
+frappe.example.org
+frappe
+Etc/UTC
+1
+n
+n
+n
+1
+0
+2
+1
 IN
-then fail 'Duplicate repository accepted'; fi
-has "$WORK/plan" 'Duplicate repository'
+has "$WORK/prompts" 'Duplicate repositories are not allowed'
+row "$WORK/plan" 'Custom app: replacement_app' main
 reject bash "$INSTALLER" --plan --target 22.04 >/dev/null
 reject bash "$INSTALLER" --target 24.04 >/dev/null
-expect test "$(bash "$INSTALLER" --version)" = 1.0.0-rc.2
+expect test "$(bash "$INSTALLER" --version)" = 1.0.0-rc.3
 expect test "$(find "$WORK/alone" -mindepth 1 | wc -l)" -eq 1
 pass 'Standalone, ERPNext/HRMS, Business Connect and multiple custom plan paths; no installer side effects'
+
+TERM=xterm plan 24.04 <<'IN'
+17
+15
+4
+5
+n
+y
+y
+n
+n
+n
+n
+not-a-domain
+frappe.example.org
+root
+frappe
+Etc/UTC
+1
+n
+n
+n
+1
+4
+2
+1
+IN
+expect test "$(grep -E '^[0-9][0-9] / ' "$WORK/plan" | cut -c1-2 | paste -sd,)" = '01,02,03,04,05,06,07,08,09'
+for group in Platform 'Site configuration' Applications 'Runtime components' 'Resource allocation' 'Security and web access'; do
+    grep -Fxq -- "$group" "$WORK/plan"
+done
+has "$WORK/plan" ' OSDuo Frappe Installer'
+has "$WORK/plan" 'Version 1.0.0-rc.3 | '
+has "$WORK/plan" '  4. OSDuo Business Connect (v16 only)'
+has "$WORK/plan" '  5. Custom application selection'
+has "$WORK/prompts" 'Invalid selection. Business Connect requires Frappe v16.'
+has "$WORK/prompts" 'Invalid input. Use a DNS name'
+has "$WORK/prompts" 'Invalid input. Use a valid non-root Linux username.'
+row "$WORK/plan" 'India Compliance' 'version-15 (Site)'
+row "$WORK/plan" ERPNext 'version-15 (Site)'
+reject has "$WORK/prompts" 'Certificate registration email'
+reject has "$WORK/plan" $'\033'
+reject has "$WORK/prompts" $'\033'
+python3 - "$WORK/plan" "$WORK/prompts" <<'PY'
+import pathlib, sys
+menu, prompts = (pathlib.Path(p).read_text() for p in sys.argv[1:])
+assert "  15. Frappe v15\n  16. Frappe v16\n" in menu
+assert "  1. HTTP only\n  2. Public HTTPS" in menu
+apps = ["ERPNext", "Frappe HRMS", "India Compliance", "Frappe CRM", "Frappe Helpdesk", "Frappe Insights"]
+assert "\n" + "\n\n".join(f"Install {app}? (y/n) [n]: " for app in apps) + "\n" in prompts
+assert prompts.count("Select Frappe version [16]:") == 2
+assert prompts.count("Select installation profile [1]:") == 2
+PY
+pass 'Numbered sections, spaced and vertical choices, human app names, retries and plain structured plans'
+
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    SITE=frappe.example.org TLS=1
+    confirm_and_lock() { info "FIXTURE preflight $STEP"; }
+    package_setup() { info "FIXTURE packages $STEP"; }
+    prepare_swap() { info "FIXTURE swap $STEP"; }
+    configure_timezone() { info "FIXTURE timezone $STEP"; }
+    make_user() { info "FIXTURE account $STEP"; }
+    install_runtimes() { info "FIXTURE runtimes $STEP"; }
+    prepare_app_repos() { info "FIXTURE repos $STEP"; }
+    configure_database() {
+        if [[ ${BLOCK_DB:-no} == yes ]]; then die 'Fixture rejected database authentication.'; fi
+        info "FIXTURE database $STEP"
+    }
+    init_bench() { info "FIXTURE bench $STEP"; }
+    start_redis() { info "FIXTURE redis $STEP"; }
+    create_database() { info "FIXTURE site database $STEP"; }
+    bootstrap_site() { info "FIXTURE site $STEP"; }
+    configure_site() { return 0; }
+    install_apps() { info "FIXTURE apps $STEP"; }
+    configure_permissions() { info "FIXTURE permissions $STEP"; }
+    start_application_services() { info "FIXTURE supervisor $STEP"; }
+    direct_ping() { return 0; }
+    configure_firewall() { info "FIXTURE firewall $STEP"; }
+    start_nginx() { info "FIXTURE nginx $STEP"; }
+    api_ping() { return 0; }
+    validate_dns() { info "FIXTURE DNS $STEP"; }
+    provision_https() { info "FIXTURE certificate $STEP"; }
+    finish_validation() { info "FIXTURE report $STEP"; }
+    execute_installation > "$WORK/stages"
+    expect test "$(grep -E '^\[[0-9]{2}/14\]' "$WORK/stages" | cut -c2-3 | paste -sd,)" = \
+        '01,02,03,04,05,06,07,08,09,10,11,12,13,14'
+    has "$WORK/stages" 'FIXTURE redis [10/14]'
+    has "$WORK/stages" 'FIXTURE nginx [13/14]'
+    has "$WORK/stages" 'SKIP  Public HTTPS was not selected.'
+    reject has "$WORK/stages" 'FIXTURE DNS'
+    TLS=2 execute_installation > "$WORK/stages"
+    has "$WORK/stages" 'FIXTURE DNS [02/14]'
+    has "$WORK/stages" 'FIXTURE certificate [13/14]'
+    if (BLOCK_DB=yes; execute_installation) > "$WORK/stages"; then fail 'Execution proceeded after database rejection'; fi
+    has "$WORK/stages" 'FAIL  Fixture rejected database authentication.'
+    reject has "$WORK/stages" '[09/14]'
+)
+pass 'Actual execution stage order, HTTP/HTTPS branches and early failure reporting'
+
+python3 - "$INSTALLER" "$WORK" <<'PY'
+import errno, os, pathlib, pty, select, shutil, subprocess, sys, termios, time
+
+installer, work = sys.argv[1:]
+code = '''source "$1"
+LOG=$2
+terminal_style
+section 01 "Example heading"
+info "Neutral info"
+pass "Verified"
+warn "Review"
+skip "Not selected"
+say "FAIL  Example failure"
+host_cmd printf '\\033[36mchild command output\\033[0m\\n'
+'''
+
+def run_pty(term, no_colour, name, script=code, replies=()):
+    env = dict(os.environ, TERM=term)
+    env.pop("NO_COLOR", None)
+    if no_colour:
+        env["NO_COLOR"] = "1"
+    logfile = os.path.join(work, name)
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvpe("bash", ["bash", "-c", script, "fixture", installer, logfile], env)
+    result = b""
+    pending = list(replies)
+    deadline = time.monotonic() + 8
+    try:
+        while True:
+            ready, _, _ = select.select([fd], [], [], max(0, deadline - time.monotonic()))
+            if not ready:
+                os.kill(pid, 9)
+                raise AssertionError("PTY fixture timed out")
+            try:
+                data = os.read(fd, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not data:
+                break
+            result += data
+            if pending and pending[0][0] in result:
+                _, value = pending.pop(0)
+                while termios.tcgetattr(fd)[3] & termios.ECHO:
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("Secret prompt did not disable echo")
+                    time.sleep(0.005)
+                os.write(fd, value + b"\n")
+    finally:
+        os.close(fd)
+        _, status = os.waitpid(pid, 0)
+    assert status == 0 and not pending
+    log = pathlib.Path(logfile).read_bytes()
+    assert b"\x1b" not in log
+    if script == code:
+        assert b"child command output" in log
+        assert b"INFO  Neutral info" in result and b"SKIP  Not selected" in result
+    for _, value in replies:
+        assert value not in result and value not in log
+    return result
+
+colour = run_pty("xterm", False, "styled.log")
+tput = shutil.which("tput", path="/usr/sbin:/usr/bin:/sbin:/bin")
+if tput:
+    cap = subprocess.run([tput, "colors"], env=dict(os.environ, TERM="xterm"), capture_output=True)
+    if cap.returncode == 0 and int(cap.stdout) >= 8:
+        assert b"\x1b[36m" in colour and b"\x1b[32mPASS" in colour
+        assert b"\x1b[33mWARN" in colour and b"\x1b[31mFAIL" in colour
+assert b"\x1b" not in run_pty("xterm", True, "no-color.log")
+assert b"\x1b" not in run_pty("dumb", False, "term-dumb.log")
+secrets_code = '''source "$1"
+LOG=$2
+get_password ADMIN_PASSWORD "Frappe Administrator password"
+read_hidden GITHUB_PAT "GitHub PAT (hidden)"
+ask_valid repo "GitHub HTTPS repository URL" "" new_repo "Invalid repository." hidden
+[[ ${#ADMIN_PASSWORD} -ge 12 && ${#GITHUB_PAT} -ge 20 && -n $repo ]]
+pass "Hidden prompts accepted."
+'''
+prompt, dummy = b"Frappe Administrator password", b"test-fixture-TTY-password"
+run_pty("dumb", False, "hidden.log", secrets_code, (
+    (prompt + b" (at least 12 characters)", dummy), (b"Confirm " + prompt, dummy),
+    (b"GitHub PAT (hidden)", b"dummy_tty_token_0000000000"),
+    (b"GitHub HTTPS repository URL", b"https://github.com/example-org/fixture-secret-repo"),
+))
+PY
+pass 'TTY-only colour, NO_COLOR, TERM=dumb, plain logs and hidden credential/URL prompts'
 
 (
     # shellcheck source=install.sh
@@ -301,9 +525,15 @@ import socket, sys
 with socket.socket(socket.AF_UNIX) as sock:
     sock.bind(sys.argv[1])
 PY
+    is_os_root() { return 0; }
+    mariadb_socket() {
+        [[ $1 == nobody ]] || return 125
+        printf "%s\n" "ERROR 1698 (28000): Access denied for user 'root'@'localhost'" >&2
+        return 1
+    }
     db_root() {
         local label good bad
-        case $2 in
+        case ${*: -1} in
             'SELECT VERSION()') label=version good=10.11.14-MariaDB-0ubuntu0.24.04.1 bad=11.8.6-MariaDB;;
             'SELECT @@bind_address') label=bind good=127.0.0.1 bad=0.0.0.0;;
             'SELECT @@port') label=port good=3306 bad=3307;;
@@ -311,7 +541,9 @@ PY
             'SELECT @@collation_server') label=collation good=utf8mb4_unicode_ci bad=utf8mb4_general_ci;;
             'SELECT IF(@@local_infile,'*) label=infile good=OFF bad=ON;;
             'SELECT @@socket') label=socket good=$WORK/db.sock bad=$WORK/missing.sock;;
-            'SELECT CONCAT(CURRENT_USER()'*) label=auth good='root@localhost / OS user root' bad='root@localhost / OS user <none>';;
+            'SELECT CURRENT_USER()') label=auth good='root@localhost' bad='anonymous@localhost';;
+            'SELECT PLUGIN_STATUS'*) label=plugin good=ACTIVE bad=DISABLED;;
+            'SELECT Priv'*) label=meta good='{"plugin":"unix_socket","authentication_string":""}' bad='{}';;
             'SELECT COUNT(*) FROM information_schema.schemata'*) label=count good=0 bad=1;;
             *) return 1;;
         esac
@@ -331,7 +563,7 @@ PY
     expect test "$(cat "$WORK/db.calls")" = $'mysql reads\nsystemctl enable mariadb supervisor\nsystemctl restart mariadb supervisor'
     has "$DB_CONFIG" 'collation-server = utf8mb4_unicode_ci'
     has "$DB_CONFIG" 'local_infile = 0'
-    has "$WORK/db.out" 'root Unix socket authentication: root@localhost / OS user root'
+    has "$WORK/db.out" 'MariaDB effective identity: root@localhost'
     expect test "$DB_SOCKET" = "$WORK/db.sock"
     while IFS='|' read -r fault label expected actual; do
         DB_FAULT=$fault
@@ -345,7 +577,6 @@ charset|character set|utf8mb4|latin1
 collation|collation|utf8mb4_unicode_ci|utf8mb4_general_ci
 infile|local_infile|OFF|ON
 socket|Unix socket|an absolute path to an available Unix socket|$WORK/missing.sock
-auth|root Unix socket authentication|root@localhost / OS user root|root@localhost / OS user <none>
 count|non-system database count|0|1
 no-connection|version series|10.11|unavailable
 EOF
@@ -359,6 +590,105 @@ EOF
     has "$WORK/db.out" 'No site was created'
 )
 pass 'MariaDB config ownership, mysql readability before restart and mandatory parameter diagnostics'
+
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    LOG=$WORK/auth-check.log
+    is_os_root() { [[ ${OS_ROOT_FIXTURE:-yes} == yes ]]; }
+    root_identity='root@localhost' plugin_status=ACTIVE
+    negative_status=1
+    negative_output="ERROR 1698 (28000): Access denied for user 'root'@'localhost'"
+    db_root() {
+        case ${*: -1} in
+            *@@external_user*) printf '%s\n' NULL; return 42 ;; # NULL is permitted and not consulted.
+            'SELECT CURRENT_USER()') [[ ${NO_CONNECTION:-no} == no ]] || return 1; printf '%s\n' "$root_identity" ;;
+            'SELECT PLUGIN_STATUS'*) printf '%s\n' "$plugin_status" ;;
+            'SELECT Priv'*) [[ $1 == --raw ]] || return 1; printf '%s\n' "$auth_fixture" ;;
+            *) return 125 ;;
+        esac
+    }
+    mariadb_socket() {
+        [[ $* == 'nobody -e SELECT CURRENT_USER()' ]] || return 125
+        printf '%s\n' "$negative_output" >&2
+        return "$negative_status"
+    }
+    for auth_fixture in \
+        '{"access":18446744073709551615,"plugin":"mysql_native_password","authentication_string":"invalid","auth_or":[{},{"plugin":"unix_socket"}]}' \
+        '{"access":18446744073709551615,"version_id":110806,"plugin":"unix_socket","authentication_string":""}' \
+        '{"version_id":110810,"plugin":"unix_socket","authentication_string":"","auth_or":[{"plugin":"mysql_native_password","authentication_string":"invalid"},{}]}'; do
+        expect validate_root_authentication > "$WORK/auth-check.out"
+        expect test "$(grep -c '^PASS  ' "$WORK/auth-check.out")" = 6
+        has "$WORK/auth-check.out" 'PASS  Unprivileged root authentication rejected by MariaDB.'
+        reject has "$WORK/auth-check.out" 'authentication_string'
+    done
+    plugin_status=INACTIVE
+    reject validate_root_authentication > "$WORK/auth-check.out"
+    has "$WORK/auth-check.out" 'expected ACTIVE; actual INACTIVE'
+    plugin_status=ACTIVE
+    # Do not count a top-level method that is absent from the effective array.
+    auth_fixture='{"plugin":"unix_socket","authentication_string":"","auth_or":[{"plugin":"mysql_native_password","authentication_string":"invalid"}]}'
+    reject validate_root_authentication > "$WORK/auth-check.out"
+    has "$WORK/auth-check.out" 'does not support Unix socket'
+    for alternate in '' '*A1234BEEF5678901234567890123456789ABCDEF'; do
+        auth_fixture=$(printf '{"plugin":"mysql_native_password","authentication_string":"%s","auth_or":[{},{"plugin":"unix_socket"}]}' "$alternate")
+        reject validate_root_authentication > "$WORK/auth-check.out"
+        has "$WORK/auth-check.out" 'has a usable or unsupported authentication alternative'
+    done
+    reject has "$LOG" 'A1234BEEF'
+    reject has "$LOG" 'authentication_string'
+    auth_fixture='{"plugin":"unix_socket","plugin":"mysql_native_password","authentication_string":"invalid"}'
+    reject validate_root_authentication > "$WORK/auth-check.out"
+    has "$WORK/auth-check.out" 'Could not validate structured'
+    auth_fixture='{"plugin":"unix_socket","authentication_string":""}'
+    root_identity='other@localhost'
+    reject validate_root_authentication > "$WORK/auth-check.out"
+    has "$WORK/auth-check.out" 'effective identity is not root@localhost'
+    root_identity='root@localhost'
+    NO_CONNECTION=yes reject validate_root_authentication > "$WORK/auth-check.out"
+    has "$WORK/auth-check.out" 'root socket connection without credentials failed'
+    OS_ROOT_FIXTURE=no reject validate_root_authentication > "$WORK/auth-check.out"
+    has "$WORK/auth-check.out" 'requires effective OS root'
+    negative_output="ERROR 1045 (28000): Access denied for user 'root'@'localhost' (using password: NO)"
+    expect validate_root_authentication >/dev/null
+    negative_status=0
+    reject validate_root_authentication > "$WORK/auth-check.out"
+    has "$WORK/auth-check.out" 'unexpectedly connected'
+    for negative_status in 1 124 127; do
+        for negative_output in "ERROR 2002 (HY000): Can't connect to local server through socket (13)" \
+            'runuser: Permission denied' \
+            "ERROR 1045 (28000): Access denied for user 'root'@'localhost' (using password: YES)" ; do
+            reject validate_root_authentication > "$WORK/auth-check.out"
+            has "$WORK/auth-check.out" 'did not reach a MariaDB authentication rejection'
+            reject has "$WORK/auth-check.out" 'PASS  Unprivileged root authentication'
+        done
+    done
+)
+pass 'MariaDB 10.11/11.8 effective authentication metadata, sanitized verdicts and login proof'
+
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    export MYSQL_PWD=dummy-inherited-password MARIADB_PWD=dummy-alternative-password HOME="$WORK/fake-home"
+    DB_SOCKET=$WORK/db.sock
+    timeout() {
+        [[ $1 == --kill-after=2s && $2 == 8s ]] || return 127
+        shift 2
+        if [[ ${1-} == runuser ]]; then
+            [[ $2 == -u && $3 == nobody && $4 == -- ]] || return 127
+            shift 4
+        fi
+        [[ $1 == /usr/bin/env && $2 == -i && $3 == LC_ALL=C && $4 == /usr/bin/mariadb &&
+           $5 == --no-defaults && $6 == --protocol=socket && $7 == "--socket=$DB_SOCKET" &&
+           $8 == --user=root && $9 == --skip-password && ${10} == --connect-timeout=4 &&
+           ${11} == --skip-reconnect ]] || return 127
+        # Execute the real environment-isolation prefix with a harmless probe.
+        "$1" "$2" "$3" /usr/bin/env
+    }
+    expect test "$(db_root -e 'SELECT CURRENT_USER()')" = LC_ALL=C
+    expect test "$(mariadb_socket nobody -e 'SELECT CURRENT_USER()')" = LC_ALL=C
+)
+pass 'Both MariaDB client invocations are timeout-bounded, socket-only and credential-free'
 
 (
     # shellcheck source=install.sh
@@ -456,7 +786,10 @@ pass 'Swap tolerance, zero, approval, filesystem/disk/collision safeguards, acti
         BACK_WORKERS=$count
         expect test "$(background_processes)" = "$((2*count))"
         worker_summary > "$WORK/workers.out"
-        has "$WORK/workers.out" "Gunicorn workers: 4; workers per background group: $count; total background worker processes: $((2*count)); scheduler processes: 1"
+        row "$WORK/workers.out" 'Gunicorn workers' 4
+        row "$WORK/workers.out" 'Background workers per group' "$count"
+        row "$WORK/workers.out" 'Total background worker processes' "$((2*count))"
+        row "$WORK/workers.out" 'Scheduler processes' 1
     done
 )
 pass 'Selected Linux user password messaging, sudo group and background worker totals'
