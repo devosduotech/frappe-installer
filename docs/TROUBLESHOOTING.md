@@ -12,7 +12,7 @@ Review the failed stage, operation, exit status and sanitized diagnostic in `/va
 | `Bench` not found on fresh login | Check `sudo -iu frappe`, `~/.local/bin/bench` and the PATH lines in `.profile` / `.bashrc`. Do not replace system Python or run Bench as root. |
 | GitHub repo inaccessible | Verify the exact branch/tag, org SSO/approval, GitHub login and Contents read access. Private GitHub repos can return 404 for missing permissions. Do not disable TLS or use URL tokens. |
 | Custom app dependency/identity failure | Check directory/package/distribution name, literal hooks and `tool.bench.frappe-dependencies`. Ensure mandatory apps are selected on the site. Fix or choose an appropriate ref; do not add arbitrary repositories to bypass the check. |
-| MariaDB root access denied from Bench | OS root normally authenticates via Unix socket; use the [temporary admin restore procedure](DATABASE_RESTORATION.md) for Bench, not a root password or an authentication plugin change. |
+| MariaDB error 1698 during Bench restore | See [MariaDB error 1698 during Bench restore](#mariadb-error-1698-during-bench-restore). |
 | RC.2 reported socket authentication failure despite a successful login | `@@external_user` can be `NULL` for a valid `root@localhost` session. A primary `mysql_native_password` entry in `mysql.user` does not rule out an alternative `unix_socket` method. Retest RC.3 on a clean snapshot; do not change the root account to satisfy RC.2. |
 | RC.3 unprivileged probe did not reach an authentication rejection | Confirm the socket is live and reachable by `nobody`; a filesystem error, missing executable/unit, or timeout is not proof that MariaDB rejected a login. Inspect the MariaDB journal. Do not widen socket permissions blindly, set a root password, or publish authentication metadata. |
 | MariaDB reports a different collation or settings | Check `stat -c '%U:%G %a' /etc/mysql/mariadb.conf.d/99-osduo-frappe.cnf` and `sudo -u mysql test -r /etc/mysql/mariadb.conf.d/99-osduo-frappe.cnf`. A root-side `mariadbd --print-defaults` can read files the service user cannot. Expect `root:root 644` and `utf8mb4_unicode_ci`; do not change the expected collation. Review the installer’s expected/actual report before restarting services. |
@@ -32,3 +32,17 @@ Review the failed stage, operation, exit status and sanitized diagnostic in `/va
 On failure the installer does **not** delete Bench, databases, package installs or partial service configuration. Prefer reverting a VM snapshot for a new test. If recovering in place, record affected services, inspect state and follow the relevant administration procedure; a second installer run is not a resume.
 
 Ordinary errors, SIGINT, SIGTERM and SIGHUP trigger cleanup. SIGKILL, power loss and a database outage can prevent it. Inspect `/run/osduo-frappe.*` and any `osduoprov…` account reported by the installer, use socket root to drop only the confirmed temporary account, and delete only the confirmed installer credential scratch directory. If `/usr/sbin/policy-rc.d` remains after a hard interruption, remove it **only** if the installer marker identifies it as temporary. Do not delete the site's credentials, database account or data files. Revoke a PAT if you suspect exposure.
+
+## MariaDB error 1698 during Bench restore
+
+`(1698, "Access denied for user 'root'@'localhost'")` from a non-root Bench session is expected when Bench attempts to use MariaDB's socket-authenticated root account. Follow the [temporary administrator restoration procedure](DATABASE_RESTORATION.md).
+
+| Scenario | What to do |
+|---|---|
+| Tried a password for MariaDB root | A password does not make the app user an OS-root socket client. Use `sudo mariadb` for account administration and the temporary database identity for Bench. |
+| Created the temporary account but Bench still names `root@localhost` | Include `--db-root-username frappe_restore` explicitly, substituting your actual temporary username. Simply creating the account does not select it. |
+| Access denied for the temporary account | Verify its username, local socket and password using the [authentication check](DATABASE_RESTORATION.md#3-verify-authentication). Use that same password at Bench's MySQL root password prompt. Do not pass it in command arguments. |
+| The temporary account was already removed | Authentication failure is expected. If a new restore is necessary, repeat the procedure with a fresh temporary password and remove the account again immediately afterward. |
+| Restore or migration failed | Remove any temporary restore administrator immediately and verify it is absent. Keep maintenance mode on, workers stopped and scheduling disabled. Review restricted logs and source/destination app versions, then resolve the issue or roll back to the verified snapshot before resuming. |
+
+Do not change MariaDB root authentication, enable remote root access or keep a permanent privileged restore account.

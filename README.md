@@ -32,4 +32,6 @@ sudo ./install.sh
 - [Custom apps and private repositories](docs/CUSTOM_APP_MANAGEMENT.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Development results and VM acceptance matrix](docs/TEST_RESULTS.md) · [Changelog](CHANGELOG.md)
 
+Restoring to an existing site? Follow the [Bench restore procedure for socket-authenticated MariaDB](docs/DATABASE_RESTORATION.md); do not rerun the installer.
+
 Run `./tests/validate.sh` for non-destructive development checks (Bash, ShellCheck, Python 3.11+, Git and jq). No installer checkout, automation platform, or extra files are needed at runtime. Licensed under [MIT](LICENSE).

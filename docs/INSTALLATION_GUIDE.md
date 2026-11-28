@@ -28,7 +28,7 @@ sudo ~/install.sh
 
 On a VM with a reviewed published release, you can instead download the single file from that release. Verify it against the reviewed copy before running it. Use an interactive terminal, not `curl | sudo bash`.
 
-The installer groups configuration into nine numbered sections and installation into 14 numbered stages. Defaults are in brackets; press Enter to accept the offered value. Invalid values repeat the relevant prompt. `--plan` uses the same questions and summary without requesting credentials or changing the host. An explicit planning target is shown separately from the detected host. Custom GitHub URLs are entered without terminal echo and are omitted from the plan and final report.
+The installer groups configuration into nine numbered sections and installation into 14 numbered stages. Defaults are in brackets; press Enter to accept the offered value. Invalid values repeat the relevant prompt. `--plan` uses the same questions and summary without requesting credentials or changing the host. An explicit planning target is shown separately from the detected host. Custom GitHub URLs are visible during entry and omitted from the plan and final report. PATs and passwords remain hidden.
 
 1. Select v15 or v16 and a profile. Standalone does not include ERPNext unless you choose a profile that adds it. Business Connect is v16-only, uses CRM and the repository/ref you supply, and does not accept additional applications.
 2. For custom apps enter clean `https://github.com/OWNER/REPO` URLs, a short branch or release tag, and the Frappe package name or `auto`. Choose public or private, and whether to install on the site or prepare the app in Bench only. Repeat as needed.
@@ -46,3 +46,5 @@ The default target is 4096 MiB. Active swap at target or up to 5% below it is ac
 Sign in at the reported URL as `Administrator`. Verify a second SSH session, browser login, document PDF generation, authorized/unauthorized private attachments and realtime behavior. Reboot a test VM and repeat basic checks. If you chose HTTP only, **do not send credentials over an untrusted network**; use an isolated network or a [trusted HTTPS edge](ADMINISTRATION_MANUAL.md#using-an-existing-reverse-proxy).
 
 If a required check fails, keep the log and snapshot. See [troubleshooting](TROUBLESHOOTING.md) before making changes. The installer leaves partial installations in place for diagnosis and will refuse to overwrite them.
+
+To import a backup into a provisioned site, follow the [database restoration guide](DATABASE_RESTORATION.md) instead of rerunning the installer. Bench must explicitly select the temporary database administrator; the installer leaves MariaDB root on Unix-socket authentication.
