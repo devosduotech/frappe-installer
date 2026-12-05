@@ -2,7 +2,7 @@
 
 An interactive, standalone Bash installer for Frappe Framework v15 and v16 on **fresh, dedicated Ubuntu Server 24.04 or 26.04 LTS amd64 VMs**. It sets up one site with MariaDB, Bench-managed Redis, Supervisor and Nginx. ERPNext and other apps are optional.
 
-**Current development release candidate: `v1.0.0-rc.8`.** It resolves Python dependencies for all selected apps together and verifies the environment before creating the site. Clean-VM acceptance is pending. **T01 passed on RC.5; T04 passed on RC.6.** See [test results](docs/TEST_RESULTS.md) for the RC.7 failure and RC.8 retest plan. Do not use the installer to upgrade, repair, or add a site to an existing server.
+**Current release candidate: `v1.0.0-rc.9`.** It waits for Fail2ban's SSH jail before configuring Nginx and retains RC.8's combined Python dependency resolution. RC.9 clean-VM acceptance is pending. **T01 passed on RC.5; T04 passed on RC.6.** See the [RC.8 live outcome and RC.9 retest plan](docs/TEST_RESULTS.md#rc-056--fail2ban-startup-readiness). Do not use the installer to upgrade, repair, or add a site to an existing server.
 
 | Profile | What goes on the site |
 |---|---|
@@ -24,6 +24,8 @@ sudo ./install.sh
 ```
 
 `./install.sh --plan --target 26.04` previews that release even on an unsupported Linux development host. Plan mode does not request passwords, use the network, or change the host.
+
+After installation, use the application user's login shell for Bench: `sudo -iu frappe` (substitute the selected username), then `cd ~/frappe-bench` and run `bench version`. Do not run Bench itself as root.
 
 ## Documentation
 

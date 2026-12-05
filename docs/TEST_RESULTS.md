@@ -78,7 +78,7 @@ The blocker was a false assumption that `@@external_user` must be `root`. A conf
 
 **Unverified:** Live private GitHub PAT authentication, scheduler-triggered jobs, `bench update`, fresh-server disaster recovery, production/concurrent-user capacity, public HTTPS/ACME, installer-managed firewall, live installation at the exact RAM floor, and restoration of non-empty attachment archives in T04. Frappe Flow execution and persistence were not established: its socket was observed before reboot but not in the immediate post-reboot listener output.
 
-**Next planned deployment — T02:** Use `v1.0.0-rc.8` on Ubuntu 24.04 Minimal amd64 with Frappe v16, ERPNext and HRMS in a development environment. Verify `nano` is available after installation. No T02 result is recorded yet. This is separate from the Ubuntu 26.04 Production failure below.
+**Next planned deployment — T02:** Use `v1.0.0-rc.9` on Ubuntu 24.04 Minimal amd64 with Frappe v16, ERPNext and HRMS in a development environment. Verify `nano` is available after installation. No T02 result is recorded yet. This is separate from the Ubuntu 26.04 Production failures below.
 
 **Environment lifecycle:** The T01 and T04 acceptance VMs were reported decommissioned. Deletion has not been confirmed. Their historical acceptance results still stand.
 
@@ -118,7 +118,29 @@ Both `uv pip check` and `pip check` rejected `python-dateutil 4.0.0`: Frappe req
 
 **Ubuntu 26.04 targeted runtime — Python passed; full preparation incomplete:** With the exact RC-055 app revisions, Node 24.23.0, Python 3.14.10, uv 0.13.10 and Bench 5.31.1, RC.8 initialized Bench, installed the combined Python environment and registered the apps. Both `uv pip check` (227 installed distributions including seeded pip) and `pip check` passed in the running container. Installed metadata confirmed `holidays 0.109`, `python-dateutil 2.9.0.post0`, `botocore 1.44.19` and Frappe Flow `0.1.28` editable from the Framework checkout. The outer 15-minute container limit expired during JavaScript preparation, before the end-of-stage checks or inventory write. This is evidence for the actual Python correction, not a pass for all of Stage 09, all of Stage 11, or clean-VM acceptance.
 
-**RC.8 clean-VM acceptance — PENDING.** Retest the failed Ubuntu 26.04.1 Minimal/v16/ERPNext + HRMS/Production/HTTP case from a clean snapshot with UFW and Fail2ban selected, then run T02 on Ubuntu 24.04 Minimal. Confirm all 14 stages, both Python checks, three installed site apps, asset build and migration, browser login and an ERPNext and HRMS workflow. Check the `root:root`/`0600` inventory and record app commits and the relevant resolved versions; newer compatible selections are acceptable. Review SSH reachability, firewall, Redis/Supervisor groups, normal and web-only Bench restarts, authenticated realtime, PDF and reboot persistence. Test v15 and the remaining HTTPS/custom/private profiles separately as listed in the matrix. Do not include real hostnames, addresses, credential material or customer information in published evidence.
+**RC.8 live result for RC-055:** The original v16 ERPNext + HRMS dependency conflict did not recur in the live production-profile retest. That run completed dependency preparation, site application installation and Supervisor setup, but did not complete installation. See RC-056 below.
+
+## RC-056 — Fail2ban startup readiness
+
+**RC.8 live result: Automated installation failed at Stage 13; manually recovered with infrastructure and browser access validated.** The clean host was Ubuntu Server 26.04 LTS Minimal amd64 under KVM, with 2 vCPU, 4 GiB installed RAM (~3.3 GiB visible), 60 GB disk, and ~4 GiB swap. The profile was Frappe v16 with ERPNext and HRMS, Production over HTTP, with UFW and Fail2ban selected, two Gunicorn workers and one background worker per group. Versions: Frappe 16.63.1, ERPNext 16.62.0, HRMS 16.60.2, Python 3.14.10, Bench 5.31.1, Node 24.23.0, Yarn 1.22.22 and MariaDB 11.8.6. The installer resolved `holidays 0.109` and `python-dateutil 2.9.0.post0`, installed Python and JavaScript dependencies, created the site, installed its apps, and configured Supervisor. RC-055 passed for this combination.
+
+The `Type=simple` Fail2ban unit reported active before its control endpoint and SSH jail were ready. The immediate jail check failed; automated Nginx configuration and Stage 14 never ran. Fail2ban subsequently answered `pong` and reported the active `sshd` jail using the systemd journal backend without a configuration change or reinstall.
+
+**Manual recovery:** The operator used the original RC.8 Nginx renderer. An immediate request after a manual reload hit the previous default virtual host and returned 404. A controlled restart and bounded API check with the same generated config succeeded. Direct and proxied API pings, Socket.IO polling handshake, untrusted-origin 403, backup and protected-private route 404s, denied web-account access to site configuration, active services, seven running Supervisor processes, and basic browser access were verified. No Nginx errors were observed at validation time. Standard `bench restart` and `bench restart --web` passed; database backup and restoration were operator-confirmed. The later recovered environment had six site apps and 234 compatible Python packages; additional apps were **not** installed by the original unattended run. This is not evidence of complete browser workflows, native PDF, attachment restoration, a WebSocket upgrade, reboot persistence, or other skipped Stage 14 checks.
+
+| Service | RC.9 readiness review |
+|---|---|
+| MariaDB | Reviewed Ubuntu units use `Type=notify`; the installer also validates SQL over the local socket, runtime parameters and root authentication. No new startup workaround. |
+| Supervisor and Redis | Supervisor's unit does not wait for XML-RPC readiness. Stage 10 now checks for a valid daemon PID through its control interface before the first `supervisorctl update`: at most 15 attempts, 1-second pauses, 2-second command limits with up to 1 second of kill grace. Existing Redis cache/queue `PING` and Supervisor process-group retries remain. |
+| Gunicorn and Socket.IO | Existing direct Gunicorn `pong` retries after startup and restart remain. Final validation retains separate Socket.IO permissions, polling handshake and WebSocket upgrade probes with retries. |
+| Nginx | Keeps config syntax validation, `enable --now`, graceful reload, and the bounded canonical API `pong` checks for HTTP and HTTPS. An HTTP success response containing the wrong body is not readiness. No global reload-to-restart change. |
+| Fail2ban and final validation | After one restart, poll about once a second for active systemd state, client `pong`, and successful `sshd` status. A single 60-second monotonic deadline includes command execution and waits; each probe is capped at 3 seconds or the remaining budget, whichever is shorter. Timeout allows up to 5 more seconds for a classified diagnostic snapshot. Stage 14 reuses the readiness check and verifies enablement. No socket path is hardcoded, and no raw journal or client output enters the readiness diagnostics. |
+
+**RC.9 development validation:** The complete suite passed, including Bash syntax, ShellCheck, embedded Python, upstream Bench and Frappe compatibility, resource and RC.8 resolver fixtures, secret redaction, generated HTTP/HTTPS `nginx -t`, and `git diff --check`. Service fixtures cover immediate and delayed readiness, activating/inactive/failed units, dead or hanging clients, missing jail, unexpected successful responses, invalid config, optional and no-SSH skips, single/multiple nonstandard ports, SSH exemption, Stage 13 failure gating, Stage 14 readiness, a delayed Supervisor RPC endpoint, and Nginx returning a transient old-vhost 404 before valid `pong`.
+
+**Real daemon/client container tests:** Ubuntu 24.04's Fail2ban 1.0.2 and Ubuntu 26.04's 1.1.0 passed `fail2ban-client -t`, delayed server launch, `pong` and `sshd` status with `backend=systemd` configured and a non-default control endpoint. Packaged Supervisor RPC PID probes passed on both. These containers used real Fail2ban and Supervisor processes with a synthetic systemd activation signal for Fail2ban; they did not attest PID 1 service activation, real SSH journal traffic, nftables enforcement, or reboot behavior. `tests/integration-fail2ban.sh` reproduces the Fail2ban portion in a disposable container.
+
+**RC.9 clean-VM acceptance — PENDING.** Retest the Ubuntu 26.04 Minimal/v16/ERPNext + HRMS/Production/HTTP case from a clean snapshot with UFW and Fail2ban selected, then run T02 on Ubuntu 24.04 Minimal. Confirm all 14 stages including readiness and Nginx activation, both dependency checks, inventory ownership/mode, exact site apps, asset build and migration, SSH/firewall behavior, browser workflows, native PDF, authorized attachments, WebSocket upgrade, and reboot persistence. Test v15 and the other HTTPS/custom/private profiles separately. Do not publish real hostnames, addresses, customer data or credential material.
 
 ## Development checks
 
@@ -221,13 +243,13 @@ Use a clean snapshot for each test. Capture image/version, OS updates, installed
 | Ubuntu Server (amd64) | Frappe | Profile/smoke focus | Status |
 |---|---|---|---|
 | 24.04 Minimal | v15 | T01 ERPNext + HRMS + India Compliance, 2 vCPU/4 GiB and patched Qt | **CLOSED — PASSED** on RC.5 Attempt 5; Attempts 1–4 failed; final-release regression pending |
-| 24.04 Minimal | v16 | T02 ERPNext + HRMS | RC.8 pending |
+| 24.04 Minimal | v16 | T02 ERPNext + HRMS | RC.9 pending |
 | 24.04 Minimal | v16 | Standalone, upstream MariaDB, Chromium | Pending |
 | 24.04 Full | v15 | ERPNext + HRMS | Pending |
 | 24.04 Full | v16 | ERPNext + HRMS | Pending |
 | 26.04 Minimal | v15 | MariaDB 11.8/Redis 8, patched Qt and 2 vCPU/4 GB | Pending |
 | 26.04.1 LTS Minimal | v16 | T04 Business Connect and CRM | Attempt 1 **CLOSED — FAILED** on RC.5; Attempt 2 **CLOSED — PASSED** on RC.6 |
-| 26.04.1 LTS Minimal | v16 | ERPNext + HRMS, Production/HTTP, UFW and Fail2ban | **FAILED** on RC.7 at Stage 11 (RC-055); RC.8 retest pending |
+| 26.04 LTS Minimal | v16 | ERPNext + HRMS, Production/HTTP, UFW and Fail2ban | RC.7 **FAILED** at Stage 11 (RC-055); RC.8 **FAILED** at Stage 13, manually recovered (RC-056); RC.9 pending |
 | 26.04 Full | v15 | Standard + multiple custom apps | Pending |
 | 26.04 Full | v16 | Production with public HTTPS | Pending |
 

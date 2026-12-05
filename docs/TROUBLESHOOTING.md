@@ -9,7 +9,7 @@ Review the failed stage, operation, exit status and sanitized diagnostic in `/va
 | Existing installation, package, path or port detected | Use another clean VM. Inspect `sudo ss -lntp`, `dpkg-query -l`, `/home` and existing database data. Do not remove an unknown service or database to make the installer pass. |
 | Missing APT candidate or incompatible series | Confirm the server release, architecture, trusted mirrors and `universe`; inspect `apt-cache policy mariadb-server redis-server`. Do not mix Ubuntu codenames. |
 | Patched Qt dependency check failed | Inspect the apt simulation and t64 dependencies. Do not install foreign libc packages or substitute unpatched Qt; use a supported VM target. |
-| `Bench` not found on fresh login | Check `sudo -iu frappe`, `~/.local/bin/bench` and the PATH lines in `.profile` / `.bashrc`. Do not replace system Python or run Bench as root. |
+| `bench: command not found` | Use `sudo -iu frappe` (substitute the selected application user), then `cd ~/frappe-bench` and `bench version`. Check `command -v bench`, `~/.local/bin/bench` and the PATH lines in `.profile` / `.bashrc` as that user. Do not use `sudo -E` to run Bench as root. |
 | GitHub repo inaccessible | Verify the exact branch/tag, org SSO/approval, GitHub login and Contents read access. Private GitHub repos can return 404 for missing permissions. Do not disable TLS or use URL tokens. |
 | Custom app dependency/identity failure | Check directory/package/distribution name, literal hooks and `tool.bench.frappe-dependencies`. Ensure mandatory apps are selected on the site. Fix or choose an appropriate ref; do not add arbitrary repositories to bypass the check. |
 | MariaDB error 1698 during Bench restore | See [MariaDB error 1698 during Bench restore](#mariadb-error-1698-during-bench-restore). |
@@ -23,6 +23,7 @@ Review the failed stage, operation, exit status and sanitized diagnostic in `/va
 | Stage 11 Python dependency check fails | RC.8 rechecks after bootstrap and before site app hooks. RC.7 checked after separate Python installs and could discard uv's diagnostic output. Use the read-only check below. Do not bypass validation or rerun the installer on this host. |
 | Bench asks for sudo during installation | RC.4 should not prompt for a service restart during provisioning. Check the installer and Bench versions and the failed operation. Normal administrative `bench restart` after installation is different and still requires normal sudo authentication. |
 | Redis or workers not ready | Use `redis-cli -p 11000 ping`, `redis-cli -p 13000 ping` and `sudo supervisorctl status`. Ensure the Ubuntu Redis service stays disabled and all four backend TCP listeners are loopback only. |
+| Stage 13 stops waiting for Fail2ban | Check the restricted log for attempts, elapsed time, the last probe outcomes and classified journal entries. An active unit alone is not readiness. Use the [read-only checks below](#fail2ban-startup-diagnostics). Nginx is not configured if this gate fails. |
 | Nginx fails or serves a wrong site | Check `sudo nginx -t`, certificate paths, log format include order and the `Host` header. The default HTTP vhost rejects unknown names. Inspect `sudo journalctl -u nginx` without publishing unreviewed output. |
 | Frappe ping works but UI CSS is broken | Probe the actual CSS URL, inspect `sites/assets` links and use `namei -l` / `getfacl`. Reapply only [public asset ACLs](CUSTOM_APP_MANAGEMENT.md#refresh-public-asset-acls). |
 | Socket.IO `403`, `502` or connection failure | Match the browser URL scheme and FQDN in the exact Origin map, check the Unix socket and Nginx `www-data` access, and verify HTTP/1.1 WebSocket upgrades at the edge. Do not make all origins trusted. |
@@ -35,6 +36,17 @@ On failure the installer does **not** delete Bench, databases, package installs 
 
 Ordinary errors, SIGINT, SIGTERM and SIGHUP trigger cleanup. SIGKILL, power loss and a database outage can prevent it. Inspect `/run/osduo-frappe.*` and any `osduoprov…` account reported by the installer, use socket root to drop only the confirmed temporary account, and delete only the confirmed installer credential scratch directory. If `/usr/sbin/policy-rc.d` remains after a hard interruption, remove it **only** if the installer marker identifies it as temporary. Do not delete the site's credentials, database account or data files. Revoke a PAT if you suspect exposure.
 
+## Fail2ban startup diagnostics
+
+```bash
+sudo systemctl status --no-pager fail2ban
+sudo journalctl -u fail2ban.service -n 25 --no-pager
+sudo timeout 3s fail2ban-client ping
+sudo timeout 3s fail2ban-client status sshd
+```
+
+Keep raw status and journal output local; they can include addresses or configuration details. A missing endpoint suggests the server has not bound its configured socket or failed to start. A `pong` without `sshd` status means the server is reachable but the jail is not ready. Check the service and configuration before restarting anything; do not disable Fail2ban or loosen SSH policy to pass the installer. On RC.8 a jail that became ready after the failure did **not** resume the installation or run Nginx and Stage 14 automatically.
+
 ## Python environment diagnostics
 
 From the Bench directory as the application user (not root):
@@ -45,7 +57,7 @@ From the Bench directory as the application user (not root):
     --python "$PWD/env/bin/python" --invert --package python-dateutil --show-version-specifiers
 ```
 
-The second command traces the distribution involved in RC-055; replace it when investigating another conflict. RC.7 with ERPNext could install `holidays 0.110`, which requires `python-dateutil>=4,<5`, conflicting with Frappe and botocore below 3. Downgrading only `python-dateutil` would leave `holidays` broken. The proposed two-package repair was tested only as a dry-run on the partial VM. Prefer an RC.8 retest from a clean snapshot. Distinguish `bench version` (apps in Bench) from `bench --site <fqdn> list-apps` (apps on a site). Never publish an unreviewed freeze, tree or installer log.
+The second command traces the distribution involved in RC-055; replace it when investigating another conflict. RC.7 with ERPNext could install `holidays 0.110`, which requires `python-dateutil>=4,<5`, conflicting with Frappe and botocore below 3. Downgrading only `python-dateutil` would leave `holidays` broken. The proposed two-package repair was tested only as a dry-run on the partial VM. Prefer RC.9 from a clean snapshot. Distinguish `bench version` (apps in Bench) from `bench --site <fqdn> list-apps` (apps on a site). Never publish an unreviewed freeze, tree or installer log.
 
 ## MariaDB error 1698 during Bench restore
 

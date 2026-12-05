@@ -37,10 +37,12 @@ bash -n "$INSTALLER"
 bash -n "$ROOT/tests/validate.sh"
 bash -n "$ROOT/tests/integration-bootstrap.sh"
 bash -n "$ROOT/tests/dependency-resolution.sh"
+bash -n "$ROOT/tests/integration-fail2ban.sh"
 "${SHELLCHECK:-shellcheck}" "$INSTALLER"
 "${SHELLCHECK:-shellcheck}" "$ROOT/tests/validate.sh"
 "${SHELLCHECK:-shellcheck}" "$ROOT/tests/integration-bootstrap.sh"
 "${SHELLCHECK:-shellcheck}" "$ROOT/tests/dependency-resolution.sh"
+"${SHELLCHECK:-shellcheck}" "$ROOT/tests/integration-fail2ban.sh"
 pass 'Bash syntax and ShellCheck'
 
 python3 - "$INSTALLER" <<'PY'
@@ -267,7 +269,7 @@ reject has "$WORK/plan" 'fixture-password'
 row "$WORK/plan" 'Custom app: replacement_app' main
 reject bash "$INSTALLER" --plan --target 22.04 >/dev/null
 reject bash "$INSTALLER" --target 24.04 >/dev/null
-expect test "$(bash "$INSTALLER" --version)" = 1.0.0-rc.8
+expect test "$(bash "$INSTALLER" --version)" = 1.0.0-rc.9
 expect test "$(find "$WORK/alone" -mindepth 1 | wc -l)" -eq 1
 pass 'Standalone, ERPNext/HRMS, Business Connect and multiple custom plan paths; no installer side effects'
 
@@ -302,7 +304,7 @@ for group in Platform 'Site configuration' Applications 'Runtime components' 'Re
     grep -Fxq -- "$group" "$WORK/plan"
 done
 has "$WORK/plan" ' OSDuo Frappe Installer'
-has "$WORK/plan" 'Version 1.0.0-rc.8 | '
+has "$WORK/plan" 'Version 1.0.0-rc.9 | '
 has "$WORK/plan" '  4. OSDuo Business Connect (v16 only)'
 has "$WORK/plan" '  5. Custom application selection'
 has "$WORK/prompts" 'Invalid selection. Business Connect requires Frappe v16.'
@@ -324,6 +326,72 @@ assert prompts.count("Select Frappe version [16]:") == 2
 assert prompts.count("Select installation profile [1]:") == 2
 PY
 pass 'Numbered sections, spaced and vertical choices, human app names, retries and plain structured plans'
+
+mkdir "$WORK/service-bin"
+install -m 0755 "$ROOT/tests/service-command-fixture.py" "$WORK/service-bin/probe"
+for cmd in systemctl fail2ban-client journalctl supervisorctl; do ln -s probe "$WORK/service-bin/$cmd"; done
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    export PATH="$WORK/service-bin:$PATH" SERVICE_CALLS="$WORK/service-calls" SERVICE_CASE
+    LOG=$WORK/service.log
+    FAIL2BAN_POLL_SECONDS=0.04
+    for SERVICE_CASE in ready activating socket_delay jail_delay failed inactive socket jail hang wrong_ping wrong_jail; do
+        : > "$SERVICE_CALLS"
+        : > "$LOG"
+        case $SERVICE_CASE in
+            ready|activating|socket_delay|jail_delay)
+                expect fail2ban_readiness 2
+                has "$LOG" 'Fail2ban readiness: ready;'
+                if [[ $SERVICE_CASE == ready ]]; then
+                    expect test "$(grep -c '^systemctl is-active' "$SERVICE_CALLS")" = 1
+                else
+                    (( $(grep -c '^systemctl is-active' "$SERVICE_CALLS") >= 3 ))
+                fi ;;
+            *)
+                # Use a short deadline, including when a client would hang for 30 seconds.
+                started=$EPOCHREALTIME
+                reject fail2ban_readiness 0.45
+                ended=$EPOCHREALTIME
+                awk -v start="$started" -v end="$ended" 'BEGIN {exit !(end-start >= .44 && end-start < 2.5)}'
+                has "$LOG" 'Fail2ban service status: ActiveState='
+                has "$LOG" 'Fail2ban recent journal (classified; raw text omitted):'
+                has "$LOG" 'configuration failure reported'
+                case $SERVICE_CASE in
+                    failed) has "$LOG" 'service failed'; has "$LOG" 'Result=exit-code'; has "$LOG" 'ExecMainStatus=255' ;;
+                    inactive) has "$LOG" 'service not active'; has "$LOG" 'SubState=dead' ;;
+                    socket) has "$LOG" 'control endpoint unavailable (exit 1)' ;;
+                    jail) has "$LOG" 'Fail2ban ping outcomes: pong'; has "$LOG" 'SSH jail not available (exit 1)' ;;
+                    hang) has "$LOG" 'last ping=command timed out' ;;
+                    wrong_ping) has "$LOG" 'unexpected ping response' ;;
+                    wrong_jail) has "$LOG" 'unexpected jail status response' ;;
+                esac ;;
+        esac
+        reject has "$SERVICE_CALLS" 'restart'
+        for sensitive in '192.0.2.41' 'fixture_pat_DO_NOT_LOG' 'temporary-auth'; do reject has "$LOG" "$sensitive"; done
+    done
+    : > "$SERVICE_CALLS"
+    BAN=y SSH_PORTS=2222 TLS=1 SERVICE_CASE=socket_delay FAIL2BAN_READY_SECONDS=2 validate_services
+    has "$SERVICE_CALLS" 'systemctl is-enabled --quiet fail2ban'
+    has "$SERVICE_CALLS" 'fail2ban-client status sshd'
+    reject has "$SERVICE_CALLS" 'restart'
+
+    write_redis_supervisor_config() { :; }
+    redis_ready() { printf 'redis %s\n' "$1" >> "$SERVICE_CALLS"; }
+    sleep() { :; }
+    : > "$SERVICE_CALLS"
+    SERVICE_CASE=supervisor_delay start_redis
+    expect test "$(cat "$SERVICE_CALLS")" = \
+        $'supervisorctl pid\nsupervisorctl pid\nsupervisorctl pid\nsupervisorctl update\nredis 13000\nredis 11000'
+    : > "$SERVICE_CALLS"
+    if (SERVICE_CASE=supervisor_failed; start_redis) > "$WORK/supervisor-failed"; then
+        fail 'Redis setup ran without a Supervisor control endpoint'
+    fi
+    expect test "$(grep -c '^supervisorctl pid$' "$SERVICE_CALLS")" = 15
+    reject has "$SERVICE_CALLS" 'supervisorctl update'
+    reject has "$SERVICE_CALLS" 'redis '
+)
+pass 'Fail2ban and Supervisor readiness, deadline with a hanging client, no restarts, and sanitized failures'
 
 (
     # shellcheck source=install.sh
@@ -354,9 +422,26 @@ pass 'Numbered sections, spaced and vertical choices, human app names, retries a
     start_application_services() { info "FIXTURE supervisor $STEP"; }
     enable_supervisor_mode() { info "FIXTURE Supervisor mode $STEP"; }
     direct_ping() { return 0; }
-    configure_firewall() { info "FIXTURE firewall $STEP"; }
+    BAN=n FIREWALL=n
+    find_ssh() { SSH_PORTS=${FIXTURE_PORTS-}; SSH_CLIENT_ADDR=192.0.2.41; }
+    install() { [[ $* == '-d -m 0755 /etc/fail2ban/jail.d' ]]; }
+    root_config() {
+        [[ $* == '0640 /etc/fail2ban/jail.d/osduo-sshd.local' ]] || return 1
+        cat > "$WORK/sshd.local"
+    }
     start_nginx() { info "FIXTURE nginx $STEP"; }
-    api_ping() { return 0; }
+    sleep() { :; }
+    local_get() {
+        [[ $* == 'http /api/method/ping --fail' ]] || return 99
+        printf 'probe\n' >> "$WORK/api-probes"
+        if [[ ${DELAY_NGINX:-n} == y ]]; then
+            case $(wc -l < "$WORK/api-probes") in
+                1) printf 'HTTP 404: old default host\n' >&2; return 22 ;;
+                2) printf '%s\n' '{"message":"not the site"}'; return 0 ;;
+            esac
+        fi
+        printf '%s\n' '{"message":"pong"}'
+    }
     validate_dns() { info "FIXTURE DNS $STEP"; }
     provision_https() { info "FIXTURE certificate $STEP"; }
     finish_validation() { info "FIXTURE report $STEP"; }
@@ -368,6 +453,7 @@ pass 'Numbered sections, spaced and vertical choices, human app names, retries a
     has "$WORK/stages" 'FIXTURE Supervisor mode [12/14]'
     has "$WORK/stages" 'FIXTURE nginx [13/14]'
     has "$WORK/stages" 'SKIP  Public HTTPS was not selected.'
+    has "$WORK/stages" 'SKIP  Fail2ban was not selected.'
     reject has "$WORK/stages" 'FIXTURE DNS'
     TLS=2 execute_installation > "$WORK/stages"
     has "$WORK/stages" 'FIXTURE DNS [02/14]'
@@ -380,8 +466,60 @@ pass 'Numbered sections, spaced and vertical choices, human app names, retries a
     has "$WORK/stages" 'FAIL  Fixture rejected Python dependencies.'
     reject has "$WORK/stages" 'FIXTURE site database'
     reject has "$WORK/stages" 'FIXTURE redis'
+
+    LOG=$WORK/stage-readiness.log
+    export PATH="$WORK/service-bin:$PATH" SERVICE_CALLS="$WORK/stage-service-calls" SERVICE_CASE
+    FAIL2BAN_READY_SECONDS=2 FAIL2BAN_POLL_SECONDS=0.04
+    : > "$WORK/api-probes"
+    BAN=y SERVICE_CASE=socket_delay DELAY_NGINX=y FIXTURE_PORTS=$'2222\n2223' execute_installation > "$WORK/stages"
+    has "$WORK/sshd.local" 'port = 2222,2223'
+    for setting in 'enabled = true' 'backend = systemd' 'banaction = nftables-multiport' 'maxretry = 6' \
+                   'ignoreip = 127.0.0.1/8 ::1 192.0.2.41'; do has "$WORK/sshd.local" "$setting"; done
+    has "$WORK/stages" 'Current administrative SSH client IP excluded'
+    has "$WORK/stages" 'Fail2ban SSH jail is active.'
+    has "$WORK/stages" 'FIXTURE nginx [13/14]'
+    awk '/Fail2ban SSH jail is active/ {ready=NR} /FIXTURE nginx/ {exit !(ready && ready < NR)}' "$WORK/stages"
+    has "$WORK/stages" 'FIXTURE report [14/14]'
+    expect test "$(head -n 3 "$SERVICE_CALLS")" = \
+        $'fail2ban-client -t\nsystemctl enable fail2ban\nsystemctl restart fail2ban'
+    expect test "$(grep -c '^systemctl restart fail2ban$' "$SERVICE_CALLS")" = 1
+    expect test "$(grep -c '^probe$' "$WORK/api-probes")" = 3
+    reject has "$WORK/stages" 'HTTP 404'
+    reject has "$LOG" '192.0.2.41'
+
+    : > "$SERVICE_CALLS"
+    BAN=y SERVICE_CASE=ready FIXTURE_PORTS=2222 execute_installation > "$WORK/stages"
+    has "$WORK/sshd.local" 'port = 2222'
+    : > "$SERVICE_CALLS"
+    BAN=y SERVICE_CASE=ready execute_installation > "$WORK/stages"
+    has "$WORK/stages" 'Fail2ban SSH jail: no SSH listener was found.'
+    expect test ! -s "$SERVICE_CALLS"
+    if (BAN=y SERVICE_CASE=invalid FIXTURE_PORTS=2222 execute_installation) > "$WORK/stages"; then
+        fail 'Installation proceeded after an invalid jail configuration'
+    fi
+    expect test "$(cat "$SERVICE_CALLS")" = 'fail2ban-client -t'
+    reject has "$WORK/stages" 'FIXTURE nginx'
+    reject has "$LOG" 'fixture_pat_DO_NOT_LOG'
+    : > "$SERVICE_CALLS"
+    if (BAN=y SERVICE_CASE=jail FAIL2BAN_READY_SECONDS=0.45 FIXTURE_PORTS=2222 execute_installation) > "$WORK/stages"; then
+        fail 'Installation proceeded without a ready SSH jail'
+    fi
+    has "$WORK/stages" 'Nginx was not configured.'
+    reject has "$WORK/stages" 'FIXTURE nginx'
+    reject has "$WORK/stages" '[14/14]'
+    expect test "$(grep -c '^systemctl restart fail2ban$' "$SERVICE_CALLS")" = 1
 )
-pass 'Actual execution stage order, HTTP/HTTPS branches and early failure reporting'
+pass 'Stage order, Fail2ban activation and skip guards, and HTTP readiness after an old-vhost 404'
+
+(
+    # shellcheck source=install.sh
+    source "$INSTALLER"
+    APP_USER=benchadmin BENCH_DIR=/home/benchadmin/frappe-bench bench_login_hint > "$WORK/bench-login"
+    has "$WORK/bench-login" 'sudo -iu benchadmin'
+    has "$WORK/bench-login" 'cd /home/benchadmin/frappe-bench && bench version'
+    reject has "$WORK/bench-login" 'sudo bench'
+)
+pass 'Post-install Bench login hint uses the selected application account'
 
 (
     # shellcheck source=install.sh

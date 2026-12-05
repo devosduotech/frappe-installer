@@ -1,6 +1,6 @@
 # Installation guide
 
-`1.0.0-rc.8` is the current development release candidate. Confirm `./install.sh --version` before starting a [clean-VM acceptance run](TEST_RESULTS.md#rc-055--rc7-failure-and-rc8-verification). No RC.8 clean-VM result is recorded yet.
+`1.0.0-rc.9` is the current release candidate. Confirm `./install.sh --version` before starting a [clean-VM acceptance run](TEST_RESULTS.md#rc-056--fail2ban-startup-readiness). RC.9 clean-VM acceptance is pending.
 
 ## Prepare a clean VM
 
@@ -39,11 +39,23 @@ The installer groups configuration into nine numbered sections and installation 
 
 From RC.8, Stage 07 verifies all app checkouts, including Framework. Stage 09 initializes the Bench environment, resolves all selected Python apps together, registers them and prepares JavaScript dependencies. A failed dependency check stops before the site database is created at Stage 10; MariaDB itself and the partially prepared Bench can already exist. Stage 10 still starts Bench Redis before bootstrapping the site. Stage 11 rechecks Python dependencies, installs site-selected apps, then builds assets and migrates.
 
+When Fail2ban is selected and an SSH listener is found, Stage 13 tests its configuration before enabling or restarting it. The installer then allows up to 60 seconds for the active service to answer `ping` and report the `sshd` jail. It does not restart Fail2ban again during the wait. Nginx is configured only after the check passes. On timeout, inspect the restricted log; do not rerun the installer against the partial deployment.
+
 ## Swap behavior
 
 The default target is 4096 MiB. Active swap at target or up to 5% below it is accepted without warning or extra allocation. For example, 3914 MiB is accepted for a 4096 MiB target. With a larger deficit, the installer offers to add **only the deficit** (plus page rounding and swap metadata) as a `0600` file. The default answer is no. Allocation requires ext4, no collision/symlink or competing entry for the supplemental path, and at least 12 GiB free afterward. Existing files, partitions, and their `fstab` entries are preserved. The installer verifies active capacity and adds one persistent entry when successful. A target of zero leaves swap allocation unchanged; the swap stage still configures `vm.swappiness=10`. Plan mode only describes these decisions.
 
 ## After a successful run
+
+Use the application account to work in Bench. The final screen prints the exact username and Bench directory. With the defaults, run:
+
+```bash
+sudo -iu frappe
+cd ~/frappe-bench
+bench version
+```
+
+If you are already logged in as the application user, just change to the Bench directory and run the command. Do not use `sudo bench` or `sudo -E env PATH="$PATH" bench`; Bench itself does not need to run as root.
 
 Sign in at the reported URL as `Administrator`. Verify a second SSH session, browser login, document PDF generation, authorized/unauthorized private attachments and realtime behavior. Reboot a test VM and repeat basic checks. If you chose HTTP only, **do not send credentials over an untrusted network**; use an isolated network or a [trusted HTTPS edge](ADMINISTRATION_MANUAL.md#using-an-existing-reverse-proxy).
 

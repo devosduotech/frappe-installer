@@ -7,7 +7,7 @@ export LC_ALL=C
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset CDPATH ENV BASH_ENV
 
-RELEASE=1.0.0-rc.8
+RELEASE=1.0.0-rc.9
 MIN_CPU=2
 MIN_RAM_KIB=$((3072*1024))
 RECOMMENDED_RAM_KIB=$((4*1024*1024))
@@ -30,6 +30,8 @@ SWAP_SYSCTL=/etc/sysctl.d/99-osduo-frappe.conf
 DB_CONFIG=/etc/mysql/mariadb.conf.d/99-osduo-frappe.cnf
 QEMU_CHANNEL=/dev/virtio-ports/org.qemu.guest_agent.0
 SCHEDULER_PROCESSES=1
+FAIL2BAN_READY_SECONDS=60
+FAIL2BAN_POLL_SECONDS=1
 STEP=configuration LOG='' TMP='' DB_ADMIN='' PACKAGE_POLICY=0 SSH_PORTS='' SSH_CLIENT_ADDR=''
 FAILURES=0 WARNINGS=0
 VERSION='' SITE='' SWAP_GIB=''
@@ -1531,8 +1533,14 @@ retry() {
     done
     return 1
 }
+supervisor_ready() {
+    local pid
+    pid=$(timeout --kill-after=1s 2s supervisorctl pid 2>/dev/null) || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]]
+}
 start_redis() {
     write_redis_supervisor_config /etc/supervisor/conf.d/osduo-redis.conf
+    retry 15 1 supervisor_ready || die 'Supervisor control endpoint is not ready; inspect the Supervisor service before Redis setup.'
     host_cmd supervisorctl update
     if ! retry 30 1 redis_ready 13000 || ! retry 30 1 redis_ready 11000; then
         die 'Bench Redis is not ready.'
@@ -2195,6 +2203,138 @@ check_new_firewall_listeners() {
         esac
     done <<< "$endpoints"
 }
+fail2ban_readiness() {
+    # Only structured state and fixed diagnostic descriptions reach the log.
+    # Client/status/journal output can contain administrator addresses and paths.
+    host_cmd /usr/bin/python3 -I - "$1" "$FAIL2BAN_POLL_SECONDS" <<'PY'
+import re
+import subprocess
+import sys
+import time
+
+budget, interval = map(float, sys.argv[1:])
+started = time.monotonic()
+deadline = started + budget
+
+def run(end, *args):
+    remaining = end - time.monotonic()
+    if remaining <= 0:
+        return None, "", "deadline reached"
+    try:
+        result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=min(3, remaining),
+                                text=True, errors="replace")
+    except subprocess.TimeoutExpired:
+        return None, "", "command timed out"
+    except OSError:
+        return None, "", "command could not be run"
+    return result.returncode, result.stdout, f"exit {result.returncode}"
+
+def detail(output, result):
+    text = output.lower()
+    if "permission denied" in text:
+        return f"permission denied ({result})"
+    if "failed to access socket" in text or "connection refused" in text or "no such file or directory" in text:
+        return f"control endpoint unavailable ({result})"
+    if "does not exist" in text or "unknown jail" in text:
+        return f"SSH jail not available ({result})"
+    return result
+
+attempts = 0
+phase = "service not active"
+service = ping = jail = "not attempted"
+observed = {"ping": [], "sshd status": []}
+
+def remember(kind, value):
+    values = observed[kind]
+    if value not in values:
+        values.append(value)
+
+while time.monotonic() < deadline:
+    attempts += 1
+    rc, _, service = run(deadline, "systemctl", "is-active", "--quiet", "fail2ban")
+    if rc == 0:
+        rc, text, ping = run(deadline, "fail2ban-client", "ping")
+        if rc == 0 and text.strip() == "Server replied: pong":
+            ping = "pong"
+            remember("ping", ping)
+            rc, text, jail = run(deadline, "fail2ban-client", "status", "sshd")
+            if rc == 0 and "Status for the jail: sshd" in text.splitlines():
+                finished = time.monotonic()
+                if finished <= deadline:
+                    print(f"Fail2ban readiness: ready; attempts={attempts}; elapsed={finished-started:.2f}s")
+                    sys.exit(0)
+                phase = "deadline elapsed during SSH jail probe"
+                jail = "response received too late"
+                break
+            phase = "SSH jail did not initialize"
+            jail = detail(text, jail) if rc != 0 else "unexpected jail status response"
+            remember("sshd status", jail)
+        else:
+            phase = "control endpoint did not return pong"
+            ping = detail(text, ping) if rc != 0 else "unexpected ping response"
+            remember("ping", ping)
+    else:
+        phase = "service not active"
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        time.sleep(min(interval, remaining))
+
+elapsed = time.monotonic() - started
+# One separate, shared budget for the failure snapshot, never for readiness.
+snapshot_deadline = time.monotonic() + 5
+rc, text, outcome = run(snapshot_deadline, "systemctl", "show", "fail2ban",
+                        "-p", "ActiveState", "-p", "SubState", "-p", "Result", "-p", "ExecMainStatus")
+allowed = {
+    "ActiveState": r"active|reloading|inactive|failed|activating|deactivating|maintenance|refreshing",
+    "SubState": r"dead|start-pre|start|start-post|running|exited|reload|stop|stop-sigterm|stop-sigkill|stop-post|failed|auto-restart|auto-restart-queued",
+    "Result": r"success|resources|protocol|timeout|exit-code|signal|core-dump|watchdog|start-limit-hit|oom-kill|exec-condition",
+    "ExecMainStatus": r"[0-9]{1,3}",
+}
+state = {}
+if rc == 0:
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key in allowed and re.fullmatch(allowed[key], value):
+            state[key] = value
+if state.get("ActiveState") == "failed":
+    phase = "service failed"
+print(f"Fail2ban readiness: {phase}; attempts={attempts}; elapsed={elapsed:.2f}s")
+print(f"Fail2ban probes: last service={service}; last ping={ping}; last sshd status={jail}")
+for kind, values in observed.items():
+    if values:
+        print(f"Fail2ban {kind} outcomes: {'; '.join(values[-8:])}")
+print("Fail2ban service status:", " ".join(f"{k}={v}" for k, v in state.items()) or f"unavailable ({outcome})")
+rc, text, outcome = run(snapshot_deadline, "journalctl", "--unit=fail2ban.service", "--lines=25",
+                        "--no-pager", "--output=cat")
+print("Fail2ban recent journal (classified; raw text omitted):")
+events = {
+    "server ready": "server reported ready",
+    "jail 'sshd' started": "SSH jail started",
+    "failed to start": "startup failure reported",
+    "failed to access socket": "control endpoint unavailable",
+    "failed during configuration": "configuration failure reported",
+    "main process exited": "main process exited",
+    "start request repeated too quickly": "service restart limit reached",
+}
+seen = []
+if rc == 0:
+    for line in text.splitlines():
+        lower = line.lower()
+        event = next((label for pattern, label in events.items() if pattern in lower), None)
+        if event is None and re.search(r"\b(?:error|critical|failed)\b", lower):
+            event = "error reported (inspect local journal)"
+        if event is not None:
+            seen.append(event)
+    for event in seen[-8:]:
+        print(f"  {event}")
+    if not seen:
+        print("  no recognized readiness entries")
+else:
+    print(f"  unavailable ({outcome})")
+sys.exit(1)
+PY
+}
 configure_firewall() {
     local state added port
     find_ssh
@@ -2246,10 +2386,13 @@ CONF
             if [[ $SSH_CLIENT_ADDR =~ ^[a-fA-F0-9:.]+$ ]]; then
                 warn 'Current administrative SSH client IP excluded from the Fail2ban jail; review this exemption.'
             fi
-            host_cmd fail2ban-client -t
-            host_cmd systemctl enable fail2ban
-            host_cmd systemctl restart fail2ban
-            host_cmd fail2ban-client status sshd || die 'Fail2ban did not report an active SSH jail.'
+            diagnostic_cmd 'Validate Fail2ban configuration' fail2ban-client -t ||
+                die 'Fail2ban configuration is invalid; inspect the restricted log. The service was not activated.'
+            host_cmd systemctl enable fail2ban || die 'Could not enable Fail2ban; inspect the restricted log.'
+            host_cmd systemctl restart fail2ban || die 'Could not restart Fail2ban; inspect the restricted log and the Fail2ban service status.'
+            info 'Waiting for the Fail2ban control endpoint and SSH jail.'
+            fail2ban_readiness "$FAIL2BAN_READY_SECONDS" ||
+                die "Fail2ban did not become ready within ${FAIL2BAN_READY_SECONDS}s. Review service, client and SSH jail diagnostics in the restricted log; Nginx was not configured."
             pass 'Fail2ban SSH jail is active.'
         fi
     else skip 'Fail2ban was not selected.'; fi
@@ -2804,8 +2947,8 @@ validate_services() {
         systemctl is-active --quiet certbot.timer && systemctl is-enabled --quiet certbot.timer || return 1
     fi
     if [[ $BAN == y && -n $SSH_PORTS ]]; then
-        systemctl is-active --quiet fail2ban && systemctl is-enabled --quiet fail2ban &&
-            fail2ban-client status sshd >/dev/null 2>&1 || return 1
+        timeout --kill-after=1s 3s systemctl is-enabled --quiet fail2ban &&
+            fail2ban_readiness "$FAIL2BAN_READY_SECONDS" || return 1
     fi
 }
 cpu_sample() {
@@ -2875,6 +3018,12 @@ finish_validation() {
     label 'Python dependency inventory' "${LOG%/*}/python-dependencies.json"
     label 'Sign-in URL' "$scheme://$SITE"
     label 'Frappe account' Administrator
+    bench_login_hint
+}
+bench_login_hint() {
+    info 'Run Bench as the Linux application user, not as root:'
+    say "      sudo -iu $APP_USER"
+    say "      cd $BENCH_DIR && bench version"
 }
 temporary_clean() {
     [[ -z $DB_ADMIN && ! -e $TMP/maria.cnf && ! -e $TMP/github.credential && ! -e $TMP/git-credential-osduo &&

@@ -27,6 +27,8 @@ sudo systemctl status mariadb supervisor nginx
 sudo ss -lntp
 ```
 
+If `bench` is not found, start a fresh login shell with `sudo -iu frappe`, using the installed account name. The installer adds `~/.local/bin` and `/opt/osduo-frappe/bin` to that user's PATH. Do not carry a user-writable PATH into a root Bench process with `sudo -E`. Bench can request normal sudo authorization for service restarts while Bench itself remains unprivileged.
+
 MariaDB (`3306`), Gunicorn (`8000`), Redis queue (`11000`) and Redis cache (`13000`) should bind **only** to `127.0.0.1`; the site uses MariaDB's Unix socket. Socket.IO runs on a Unix socket accessible to Nginx. Do not enable the separate system Redis service or expose backend ports. From Bench as the app user, `bench restart` restarts `frappe-bench-web` and `frappe-bench-workers`; `bench restart --web` restarts only the web group (Gunicorn and Socket.IO). Neither restarts `frappe-bench-redis`. Normal sudo authentication may be required. For stopped or failed groups, use `sudo supervisorctl status` and explicitly recover them first. Do not replace the root-managed service configs with `bench setup production`.
 
 The MariaDB drop-in is `root:root` `0644` and must be readable by `mysql`. RC.3 verifies `root@localhost` with a credential-free client, an active `unix_socket` plugin, and an effective socket authentication method in `mysql.global_priv`. The only accepted password alternative is the distribution's `mysql_native_password` method with its disabled sentinel. A credential-free attempt from `nobody` must receive a MariaDB authentication denial. The installer neither changes the root methods nor logs authentication metadata.

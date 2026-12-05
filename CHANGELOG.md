@@ -1,11 +1,18 @@
 # Changelog
 
-## v1.0.0-rc.8 — RC-055 dependency resolution; clean-VM acceptance pending
+## v1.0.0-rc.9 — RC-056 service readiness; clean-VM acceptance pending
+
+- Wait for Fail2ban to be active, answer `ping` with `pong`, and report the `sshd` jail before configuring Nginx. The 60-second readiness budget includes probe execution and sleep, with no extra restarts. On failure, append classified service, client and journal diagnostics to the restricted log and stop.
+- Check the Supervisor RPC endpoint before the first Redis configuration update. Keep existing Redis, Gunicorn, Socket.IO and Nginx application probes and the Nginx reload architecture.
+- Print Bench login and directory commands for the selected application user. Do not run Bench as root to work around `sudo`'s PATH.
+- The [RC.8 live test](docs/TEST_RESULTS.md#rc-056--fail2ban-startup-readiness) passed RC-055 for the tested stack but failed automation at Stage 13. Later manual recovery did not execute Stage 14. The dependency resolver and protected inventory from RC.8 are unchanged.
+
+## v1.0.0-rc.8 — RC-055 dependency resolution
 
 - **Fixed:** RC.7 failed at Stage 11 on Ubuntu 26.04 Minimal, Frappe v16, ERPNext + HRMS, Production. Resolving apps separately let `holidays 0.110` select `python-dateutil 4.0.0`, outside the constraints imposed by Frappe and botocore. The proposed repair was dry-run only.
 - **Changed:** Verify and stage Framework and the selected apps, create an empty Bench environment, then jointly resolve and install all editable apps (including Bench-only apps). Use Bench registration and the same Yarn command without a subsequent per-app Python install. Check dependencies before creating the site, before site app hooks, and during final validation. There is no hardcoded `holidays` or `python-dateutil` pin.
 - **Added:** Sanitized UV diagnostics and a root-only JSON inventory with runtime versions, app versions and verified commits, and installed packages and source types. It omits source URLs and is not a reproducibility guarantee.
-- **Validation:** See [RC.8 test results and clean-VM retest procedure](docs/TEST_RESULTS.md#rc-055--rc7-failure-and-rc8-verification). T01 and T04 retain their historical acceptance scope.
+- **Validation:** The [RC.8 retest](docs/TEST_RESULTS.md#rc-056--fail2ban-startup-readiness) passed RC-055 for the tested stack but stopped at Stage 13 and was manually recovered. T01 and T04 retain their historical acceptance scope.
 
 ## v1.0.0-rc.7 — RC-054 development-validated; live VM acceptance pending
 

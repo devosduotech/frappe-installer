@@ -43,7 +43,7 @@ python3 - "$WORK/inventory.json" "$actual_uv" <<'PY'
 import json, sys
 record = json.load(open(sys.argv[1]))
 rows = {p["name"]: p for p in record["packages"]}
-assert record["installer"] == "1.0.0-rc.8" and record["uv"] == sys.argv[2]
+assert record["installer"] == "1.0.0-rc.9" and record["uv"] == sys.argv[2]
 assert rows["holidays"]["version"] == "0.109"
 assert rows["python-dateutil"]["version"] == "2.9.0.post0"
 assert rows["frappe"]["source"] == "local-editable"
