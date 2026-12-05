@@ -19,6 +19,8 @@ Review the failed stage, operation, exit status and sanitized diagnostic in `/va
 | Bench reports success but app is missing | As app user, check `bench version` and `bench --site <site> list-apps`. Check app logs and migrations before restarting live services. |
 | ERPNext installation reports an ERPNext DocType under `frappe.core` | A Framework-only module map can survive registration in Redis. RC.4 clears the site cache after registering packages and before any site app hook. If a failed hook already wrote schema or app records, do not treat `list-apps` alone as proof of a complete install. |
 | Stage 10 stops during bootstrap | An initial set of tables is not a working site. Look for `OSDUO exception`, `OSDUO frame`, `OSDUO reason`, the SQL diagnostic code and subprocess status. Do not use `new-site --force` or manually mark Framework installed. Retest on a clean snapshot. |
+| Stage 09 reports Python dependency resolution or consistency failure (RC.8+) | Review `OSDUO app`, `Dependency diagnostic` and the exit status in the root-only log. Check compatible app refs, Python constraints, source access and the resolver's conflict chain. No Frappe site database was created at this point. |
+| Stage 11 Python dependency check fails | RC.8 rechecks after bootstrap and before site app hooks. RC.7 checked after separate Python installs and could discard uv's diagnostic output. Use the read-only check below. Do not bypass validation or rerun the installer on this host. |
 | Bench asks for sudo during installation | RC.4 should not prompt for a service restart during provisioning. Check the installer and Bench versions and the failed operation. Normal administrative `bench restart` after installation is different and still requires normal sudo authentication. |
 | Redis or workers not ready | Use `redis-cli -p 11000 ping`, `redis-cli -p 13000 ping` and `sudo supervisorctl status`. Ensure the Ubuntu Redis service stays disabled and all four backend TCP listeners are loopback only. |
 | Nginx fails or serves a wrong site | Check `sudo nginx -t`, certificate paths, log format include order and the `Host` header. The default HTTP vhost rejects unknown names. Inspect `sudo journalctl -u nginx` without publishing unreviewed output. |
@@ -32,6 +34,18 @@ Review the failed stage, operation, exit status and sanitized diagnostic in `/va
 On failure the installer does **not** delete Bench, databases, package installs or partial service configuration. Prefer reverting a VM snapshot for a new test. If recovering in place, record affected services, inspect state and follow the relevant administration procedure; a second installer run is not a resume.
 
 Ordinary errors, SIGINT, SIGTERM and SIGHUP trigger cleanup. SIGKILL, power loss and a database outage can prevent it. Inspect `/run/osduo-frappe.*` and any `osduoprov…` account reported by the installer, use socket root to drop only the confirmed temporary account, and delete only the confirmed installer credential scratch directory. If `/usr/sbin/policy-rc.d` remains after a hard interruption, remove it **only** if the installer marker identifies it as temporary. Do not delete the site's credentials, database account or data files. Revoke a PAT if you suspect exposure.
+
+## Python environment diagnostics
+
+From the Bench directory as the application user (not root):
+
+```bash
+/opt/osduo-frappe/bin/uv --offline --no-cache pip check --python "$PWD/env/bin/python"
+/opt/osduo-frappe/bin/uv --offline --no-cache pip tree \
+    --python "$PWD/env/bin/python" --invert --package python-dateutil --show-version-specifiers
+```
+
+The second command traces the distribution involved in RC-055; replace it when investigating another conflict. RC.7 with ERPNext could install `holidays 0.110`, which requires `python-dateutil>=4,<5`, conflicting with Frappe and botocore below 3. Downgrading only `python-dateutil` would leave `holidays` broken. The proposed two-package repair was tested only as a dry-run on the partial VM. Prefer an RC.8 retest from a clean snapshot. Distinguish `bench version` (apps in Bench) from `bench --site <fqdn> list-apps` (apps on a site). Never publish an unreviewed freeze, tree or installer log.
 
 ## MariaDB error 1698 during Bench restore
 

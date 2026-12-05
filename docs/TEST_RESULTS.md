@@ -78,7 +78,7 @@ The blocker was a false assumption that `@@external_user` must be `root`. A conf
 
 **Unverified:** Live private GitHub PAT authentication, scheduler-triggered jobs, `bench update`, fresh-server disaster recovery, production/concurrent-user capacity, public HTTPS/ACME, installer-managed firewall, live installation at the exact RAM floor, and restoration of non-empty attachment archives in T04. Frappe Flow execution and persistence were not established: its socket was observed before reboot but not in the immediate post-reboot listener output.
 
-**Next planned deployment — T02:** Use `v1.0.0-rc.7` on Ubuntu 24.04 Minimal amd64 with Frappe v16, ERPNext and HRMS in a development environment. Verify `nano` is available after installation. No T02 result is recorded yet.
+**Next planned deployment — T02:** Use `v1.0.0-rc.8` on Ubuntu 24.04 Minimal amd64 with Frappe v16, ERPNext and HRMS in a development environment. Verify `nano` is available after installation. No T02 result is recorded yet. This is separate from the Ubuntu 26.04 Production failure below.
 
 **Environment lifecycle:** The T01 and T04 acceptance VMs were reported decommissioned. Deletion has not been confirmed. Their historical acceptance results still stand.
 
@@ -95,6 +95,31 @@ The blocker was a false assumption that `@@external_user` must be `root`. A conf
 
 **RC.7 development evidence:** The full regression suite passed, including Bash syntax, ShellCheck, embedded Python, resource checks, upstream-source compatibility and generated Nginx configurations. Package setup fixtures verified that `nano` goes through candidate lookup, APT simulation, installation and installed-state verification for both Ubuntu releases and Frappe versions, including both v15 PDF package paths. A fixture also confirmed setup fails if APT leaves `nano` uninstalled. Separate disposable amd64 Ubuntu containers passed real APT candidate lookup, simulation, installation and `/usr/bin/nano --version`: Ubuntu 24.04 installed `7.2-2ubuntu0.2`; Ubuntu 26.04 installed `8.7.1-1ubuntu0.1`. These were package tests, not full installer runs. Ubuntu's package itself registered the editor alternative in auto mode on both fresh containers.
 
+## RC-055 — RC.7 failure and RC.8 verification
+
+**RC.7 clean VM — FAILED at Stage 11:** Ubuntu 26.04.1 LTS Minimal amd64, Frappe v16, ERPNext + HRMS, Production, HTTP, UFW and Fail2ban selected and no custom apps. The VM had 2 vCPU, nominal 4 GiB RAM (about 3398 MiB visible) and an existing nominal 4 GiB swap allocation. Managed Python 3.14.10, Node 24.23.0, MariaDB 11.8.6, Bench 5.31.1 and installer uv 0.13.10 were in use. Stages 01–10 passed. Stage 11 stopped after preparing ERPNext and HRMS in Bench but before installing either on the site or building assets. No OOM was recorded.
+
+Both `uv pip check` and `pip check` rejected `python-dateutil 4.0.0`: Frappe required `~=2.9.0.post0` and botocore `1.44.19` required `>=2.1,<3.0.0`. ERPNext's `holidays~=0.87` allowed `holidays 0.110`, which required `python-dateutil>=4,<5`. The RC.7 filter discarded normal uv diagnostics. A dry-run proposed `holidays 0.109` and `python-dateutil 2.9.0.post0`; **no repair was applied and no manual recovery passed**.
+
+**Actual upstream resolution with uv 0.13.10:** The exact v16 revisions below resolved 226 application/transitive packages together on Python 3.14.10. No `holidays` or `python-dateutil` pin was added. uv chose `holidays 0.109`, `python-dateutil 2.9.0.post0`, `botocore 1.44.19`, and editable Frappe Flow `0.1.28` from `flow/harness` in the Framework checkout. The result retained the Framework's direct Git requirements for PyPika (`7ef6e40215d46cd531e8c4e58650b84c11abbd04`) and Gunicorn (`54b59ca884c79dcf04d4882658a32bbaf17e999f`). The v15 set resolved 159 packages on Python 3.12.16 and also chose `holidays 0.109` and `python-dateutil 2.9.0.post0`. These are observed selections, not installer pins.
+
+| Set | Framework | ERPNext | HRMS |
+|---|---|---|---|
+| RC-055 v16 exact inputs | 16.63.1 [`042b58972f7c`](https://github.com/frappe/frappe/commit/042b58972f7c9292cbf629e4fbac336d29391195) | 16.62.0 [`76df2a3f0770`](https://github.com/frappe/erpnext/commit/76df2a3f07707d8741862b28f2dfa18078763580) | 16.60.2 [`81ab63c79fcb`](https://github.com/frappe/hrms/commit/81ab63c79fcbc8e0129dd24b9d25c75d9302bafd) |
+| v15 compatibility snapshot | 15.130.0 [`1b762edbf261`](https://github.com/frappe/frappe/commit/1b762edbf2615ab628a2ddd3d1ebe0a434b5fccb) | 15.128.0 [`377d04a36ce3`](https://github.com/frappe/erpnext/commit/377d04a36ce3e5f779d32641b709ebefe7a4ddc0) | 15.64.11 [`befd764cb614`](https://github.com/frappe/hrms/commit/befd764cb6145432af47124164cce2ee0b71ff2a) |
+
+**Regression evidence:** Offline uv fixtures with Python 3.12 and 3.14 exercise resolver backtracking, truly incompatible requirements, Python metadata, environment markers, multiple custom/Bench-only apps, direct Git and local editable sources, and drift after resolution. They verify that dependency failures stop site hooks, diagnostics retain the dependency chain without credentials, and the JSON inventory omits source URLs, paths and ref text. Stubbed stage execution asserts a Stage 09 dependency failure never reaches Redis or site database creation. Actual upstream source checks cover Bench 5.31.1 and the v15/v16 bootstrap and URL contracts. These assertions do not by themselves establish a running deployment.
+
+**Upstream behavior:** Bench 5.31.1's `init` calls `get-app`, and its environment setup also installs Framework if the checkout is already present. RC.8 calls the pinned Bench setup methods before moving the verified checkouts into `apps/`. `Bench.apps.sync()` registers apps without running a Python install. JavaScript preparation retains `yarn install --check-files`, as used by Bench for these majors. The tested `_new_site` implementations select Framework plus explicitly configured/requested site apps; simply registering a package in Bench does not put it on the site.
+
+**Container plan and web configuration checks:** Network-disabled Ubuntu 24.04 and 26.04 containers passed Production/ERPNext + HRMS plan smoke tests for both Frappe majors with a read-only timezone database. The full regression suite also ran in a disposable Ubuntu 26.04 container with Nginx 1.28.3. `nginx -t` passed for both generated HTTP and HTTPS configurations using a temporary certificate. These were not public TLS or systemd tests.
+
+**Ubuntu 24.04 targeted runtime — PASSED:** The v15 compatibility set above completed real Bench initialization, combined Python installation, registration and Yarn preparation with Node 22.23.5, Python 3.12.16, uv 0.13.10 and Bench 5.31.1. Both dependency checks passed. The `root:root`/`0600` inventory recorded `holidays 0.109`, `python-dateutil 2.9.0.post0`, and `botocore 1.34.162` alongside the verified Git revisions. This was a pre-site container test; no MariaDB site, assets, deployment services or reboot acceptance was tested.
+
+**Ubuntu 26.04 targeted runtime — Python passed; full preparation incomplete:** With the exact RC-055 app revisions, Node 24.23.0, Python 3.14.10, uv 0.13.10 and Bench 5.31.1, RC.8 initialized Bench, installed the combined Python environment and registered the apps. Both `uv pip check` (227 installed distributions including seeded pip) and `pip check` passed in the running container. Installed metadata confirmed `holidays 0.109`, `python-dateutil 2.9.0.post0`, `botocore 1.44.19` and Frappe Flow `0.1.28` editable from the Framework checkout. The outer 15-minute container limit expired during JavaScript preparation, before the end-of-stage checks or inventory write. This is evidence for the actual Python correction, not a pass for all of Stage 09, all of Stage 11, or clean-VM acceptance.
+
+**RC.8 clean-VM acceptance — PENDING.** Retest the failed Ubuntu 26.04.1 Minimal/v16/ERPNext + HRMS/Production/HTTP case from a clean snapshot with UFW and Fail2ban selected, then run T02 on Ubuntu 24.04 Minimal. Confirm all 14 stages, both Python checks, three installed site apps, asset build and migration, browser login and an ERPNext and HRMS workflow. Check the `root:root`/`0600` inventory and record app commits and the relevant resolved versions; newer compatible selections are acceptable. Review SSH reachability, firewall, Redis/Supervisor groups, normal and web-only Bench restarts, authenticated realtime, PDF and reboot persistence. Test v15 and the remaining HTTPS/custom/private profiles separately as listed in the matrix. Do not include real hostnames, addresses, credential material or customer information in published evidence.
+
 ## Development checks
 
 ```bash
@@ -103,7 +128,7 @@ The blocker was a false assumption that `@@external_user` must be `root`. A conf
 NGINX_TEST_BIN=/path/to/nginx ./tests/validate.sh
 ```
 
-The test requires Bash, ShellCheck, Git, jq and Python 3.11+. Optional Nginx configuration testing also uses OpenSSL to create a disposable certificate. It uses temporary fixtures, no `sudo`, no running services and no real credentials or deployment.
+The test requires Bash, ShellCheck, Git, jq, Python 3.11+ and uv. `OSDUO_TEST_UV` selects an absolute uv path and `OSDUO_TEST_PYTHON` selects the fixture interpreter. Optional Nginx configuration testing also uses OpenSSL to create a disposable certificate. It uses temporary fixtures, no `sudo`, no running services and no real credentials or deployment.
 
 | Check | Result |
 |---|---|
@@ -151,7 +176,7 @@ Compared the generic installer with the v15 Bash sequence and the v16 dependency
 
 `./tests/validate.sh` runs without a database. For direct upstream compatibility, point `OSDUO_UPSTREAM_DIR` at snapshots containing `15-installer.py`, `15-database.py`, `16-installer.py`, `16-database.py`, and optionally `bench-reload.py`, `15-url.py` and `16-url.py` (upstream `frappe/installer.py`, `frappe/database/__init__.py`, `bench/utils/bench.py` and `frappe/utils/data.py` at the revisions in the compatibility matrix). The source tests use fixture storage/configuration; they do not equate that with a real database or live HTTPS.
 
-The optional `tests/integration-bootstrap.sh` is for a **disposable Ubuntu Docker container**, run as root with a read-only checkout, no published ports, and no host service/config mounts. Use matching APT packages and the correct PDF runtime. Create the `frappe` account with a home directory and login shell. Use `bash tests/integration-bootstrap.sh 15 5` on Noble for the T01 application set or `bash tests/integration-bootstrap.sh 16 1` on Resolute for standalone. `OSDUO_TEST_FULL=yes` adds app install/build/migrate, HTTP/access/service checks and native PDF. `OSDUO_TEST_ADMIN=yes` adds password-authenticated Bench restarts and standard backup verification. `OSDUO_TEST_BOOTSTRAP_FAILURE=yes` injects a nonexistent database identity and verifies cleanup instead. The address mapping below is a container-only fixture, not an installer or deployment workaround.
+The optional `tests/integration-bootstrap.sh` is for a **disposable Ubuntu Docker container**, run as root with a read-only checkout, no published ports, and no host service/config mounts. Use matching APT packages and the correct PDF runtime. Create the `frappe` account with a home directory and login shell. Use `bash tests/integration-bootstrap.sh 15 5` on Noble for the T01 application set or `bash tests/integration-bootstrap.sh 16 1` on Resolute for standalone. Profile `3` selects ERPNext + HRMS. `OSDUO_TEST_DEPENDENCIES_ONLY=yes` verifies Bench, the jointly resolved environment and the protected inventory without starting MariaDB or creating a site. `OSDUO_TEST_FULL=yes` adds app install/build/migrate, HTTP/access/service checks and native PDF. `OSDUO_TEST_ADMIN=yes` adds password-authenticated Bench restarts and standard backup verification. `OSDUO_TEST_BOOTSTRAP_FAILURE=yes` injects a nonexistent database identity and verifies cleanup instead. The address mapping below is a container-only fixture, not an installer or deployment workaround.
 
 Example T01 application integration from the repository root:
 
@@ -196,12 +221,13 @@ Use a clean snapshot for each test. Capture image/version, OS updates, installed
 | Ubuntu Server (amd64) | Frappe | Profile/smoke focus | Status |
 |---|---|---|---|
 | 24.04 Minimal | v15 | T01 ERPNext + HRMS + India Compliance, 2 vCPU/4 GiB and patched Qt | **CLOSED — PASSED** on RC.5 Attempt 5; Attempts 1–4 failed; final-release regression pending |
-| 24.04 Minimal | v16 | T02 ERPNext + HRMS | Next on RC.7 — pending |
+| 24.04 Minimal | v16 | T02 ERPNext + HRMS | RC.8 pending |
 | 24.04 Minimal | v16 | Standalone, upstream MariaDB, Chromium | Pending |
 | 24.04 Full | v15 | ERPNext + HRMS | Pending |
 | 24.04 Full | v16 | ERPNext + HRMS | Pending |
 | 26.04 Minimal | v15 | MariaDB 11.8/Redis 8, patched Qt and 2 vCPU/4 GB | Pending |
 | 26.04.1 LTS Minimal | v16 | T04 Business Connect and CRM | Attempt 1 **CLOSED — FAILED** on RC.5; Attempt 2 **CLOSED — PASSED** on RC.6 |
+| 26.04.1 LTS Minimal | v16 | ERPNext + HRMS, Production/HTTP, UFW and Fail2ban | **FAILED** on RC.7 at Stage 11 (RC-055); RC.8 retest pending |
 | 26.04 Full | v15 | Standard + multiple custom apps | Pending |
 | 26.04 Full | v16 | Production with public HTTPS | Pending |
 

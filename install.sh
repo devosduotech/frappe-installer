@@ -7,7 +7,7 @@ export LC_ALL=C
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset CDPATH ENV BASH_ENV
 
-RELEASE=1.0.0-rc.7
+RELEASE=1.0.0-rc.8
 MIN_CPU=2
 MIN_RAM_KIB=$((3072*1024))
 RECOMMENDED_RAM_KIB=$((4*1024*1024))
@@ -39,7 +39,7 @@ RULE='------------------------------------------------------------'
 declare -ar STAGES=(
     'Host preflight' 'System dependencies' 'Swap configuration' 'Server timezone'
     'Linux application account' 'Runtime environment' 'Application repository validation'
-    'MariaDB configuration and validation' 'Frappe Bench initialization'
+    'MariaDB configuration and validation' 'Bench initialization and dependency preparation'
     'Redis and site creation' 'Application installation and asset compilation'
     'Supervisor and Nginx preparation' 'Security and web access configuration'
     'Final installation validation'
@@ -106,10 +106,16 @@ host_cmd() { NO_COLOR=1 "$@" 2>&1 | plain_log >> "$LOG"; }
 # Never forward raw output from credential-bearing commands or custom app code.
 # Accept only structural diagnostics; never retain source lines or exception messages.
 safe_diagnostics() {
-    /usr/bin/awk '
+    /usr/bin/awk -v app_constraints="${1:-no}" '
         count >= 120 { next }
         match($0, /^OSDUO (exception [A-Za-z_][A-Za-z0-9_]*|reason [a-z][a-z0-9_]*|frame [A-Za-z0-9_.-]+:[0-9]+ [A-Za-z0-9_<>]+|database-code [0-9]+)$/) {
             print; count++; next
+        }
+        app_constraints == "yes" {
+            if ($0 ~ /^OSDUO app [a-z][a-z0-9_]* version (unknown|[0-9][a-zA-Z0-9.!+_-]*)( python [0-9a-zA-Z.*!+_,<>=~-]+)?$/ ||
+                $0 ~ /^OSDUO app [a-z][a-z0-9_]* requires [a-z][a-z0-9_]* [0-9a-zA-Z.*!+_,<>=~-]+$/) {
+                print; count++; next
+            }
         }
         match($0, /^[[:space:]]*ERROR [0-9]+ \([A-Z0-9]+\):/) {
             print "MariaDB diagnostic: " substr($0, RSTART, RLENGTH); count++; next
@@ -132,12 +138,82 @@ safe_diagnostics() {
     '
 }
 diagnostic_cmd() {
-    local operation=$1 rc
-    shift
+    filtered_cmd safe_diagnostics "$@"
+}
+app_constraint_diagnostics() { safe_diagnostics yes; }
+filtered_cmd() {
+    local filter=$1 operation=$2 rc
+    local -a status
+    shift 2
     printf 'Operation: %s (%s)\n' "$operation" "$STEP" >> "$LOG" || return 1
-    if "$@" 2>&1 | safe_diagnostics >> "$LOG"; then return 0; else rc=$?; fi
+    if "$@" 2>&1 | "$filter" >> "$LOG"; then return 0; else status=("${PIPESTATUS[@]}"); fi
+    rc=${status[0]}
+    if (( status[1] != 0 )); then
+        say "FAIL  $operation diagnostic filter (exit ${status[1]}); raw output was not recorded."
+        (( rc != 0 )) || return "${status[1]}"
+    fi
     say "FAIL  $operation (exit $rc). See the restricted log for sanitized diagnostics."
     return "$rc"
+}
+dependency_diagnostics() {
+    # shellcheck disable=SC2016
+    /usr/bin/python3 -I -c '
+import re, sys
+
+name = r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}"
+version = r"[0-9](?:[a-zA-Z0-9.!+_-]{0,62}[a-zA-Z0-9])?"
+clause = rf"[<>=!~]{{1,3}}[ ]*{version}(?:\.\*)?"
+spec = rf"{clause}(?:,[ ]*{clause}){{0,11}}"
+package = rf"{name}(?:\[[a-zA-Z0-9._,-]{{1,80}}\])?"
+requirement = rf"{package}(?:[ ]*{spec})?"
+patterns = (
+    rf"The package `({name})` requires `({requirement})`, but `({version})` is installed",
+    rf"The package `({name})` requires `({requirement})`, but it.s not installed",
+)
+relation = re.compile(
+    rf"(?<![a-zA-Z0-9._-])`?({requirement})`? "
+    rf"(depends on|requires|conflicts with|is incompatible with) `?({requirement})`?"
+    r"(?=$|[ .,;)]| and )"
+)
+python_mismatch = re.compile(
+    rf"(?:the current |your )?Python version \(({version})\) does not satisfy Python({spec})"
+)
+heading = {
+    "No solution found": "Resolver found no compatible dependency set.",
+    "Failed to build": "A package build failed; build output was omitted.",
+    "Failed to download": "A package download failed; download details were omitted.",
+    "Failed to fetch": "A source fetch failed; source details were omitted.",
+    "Failed to read": "Package metadata could not be read; paths were omitted.",
+}
+printed = set()
+for raw in sys.stdin:
+    if len(printed) >= 120 or len(raw) > 4096:
+        continue
+    line = raw.strip()
+    messages = [msg for prefix, msg in heading.items() if prefix in line]
+    # Never relay a whole resolver line. Exclude URL/credential-bearing lines
+    # even when they contain a valid-looking part of a dependency relation.
+    if not re.search(r"://|@|[/\\]|gh[pousr]_|github_pat_|\b(?:password|token|credential|secret)\b", line, re.I):
+        for pattern in patterns:
+            if m := re.fullmatch(pattern + r"\.?", line):
+                a, b, *installed = m.groups()
+                value = f"; installed {installed[0]}" if installed else "; not installed"
+                messages.append(f"{a} requires {b}{value}.")
+        if re.match(r"(?:cause: |╰─▶ )?(?:Because |And because )", line):
+            for m in relation.finditer(line):
+                a, verb, b = m.groups()
+                messages.append(f"{a} {verb} {b}.")
+        if m := python_mismatch.search(line):
+            messages.append(f"Python {m[1]} does not satisfy Python{m[2]}.")
+        if m := re.fullmatch(rf"error: Failed to build `({requirement})`", line):
+            messages.append(f"Could not build {m[1]}.")
+        if m := re.fullmatch(rf"hint: `{name}` \(v{version}\) was included because `({name})` \(v({version})\) depends on `({name})`", line):
+            messages.append(f"{m[1]} {m[2]} depends on {m[3]}.")
+    for message in messages:
+        if message not in printed:
+            printed.add(message)
+            print("Dependency diagnostic:", message)
+'
 }
 fetch_https() { curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 600 "$@"; }
 
@@ -1196,6 +1272,9 @@ prepare_app_repos() {
     declare -gA APP_SOURCE=()
     IMPORTS=$APP_HOME/.osduo-imports
     app_at "$APP_HOME" mkdir -m 0700 -- "$IMPORTS"
+    URL[frappe]=https://github.com/frappe/frappe.git REF[frappe]=version-$VERSION PRIVATE[frappe]=0
+    stage_repo frappe frappe "$IMPORTS/frappe"
+    APP_SOURCE[frappe]=$IMPORTS/frappe
     write_git_helper
     for app in "${APPS[@]}"; do
         stage_repo "$app" "$app" "$IMPORTS/$app"
@@ -1371,21 +1450,27 @@ configure_database() {
     validate_database before-site || die 'MariaDB runtime validation failed. No site was created.'
 }
 init_bench() {
-    local rev
-    info "Verifying Frappe Framework version-$VERSION repository."
-    rev=$(remote_revision '' https://github.com/frappe/frappe.git "version-$VERSION") ||
-        die 'The Frappe release branch is not accessible.'
-    pass "Frappe Framework reference verified at ${rev:0:12}."
-    info 'Initializing Bench. Detailed output is in the restricted log.'
-    host_cmd provision_at "$APP_HOME" 30m "$APP_HOME/.local/bin/bench" init --no-backups --skip-assets \
-        --frappe-path https://github.com/frappe/frappe.git --frappe-branch "version-$VERSION" \
-        --python "$APP_PYTHON" "$BENCH_DIR" </dev/null
+    local tool_python=$APP_HOME/.local/share/uv/tools/frappe-bench/bin/python
+    check_app_constraints || die 'Selected refs do not satisfy declared application constraints.'
+    info 'Initializing Bench without separate per-app Python installs.'
+    # Stock Bench init always calls get-app. Use its pinned setup methods,
+    # creating env before moving any app into apps/ (env() otherwise installs Frappe).
+    diagnostic_cmd 'Initialize Bench directories, environment and configuration' \
+        provision_at "$APP_HOME" 5m "$tool_python" -I - "$BENCH_DIR" "$APP_PYTHON" <<'PY' ||
+import sys
+from bench.bench import Bench
+
+bench = Bench(sys.argv[1])
+bench.setup.dirs()
+bench.setup.logging()
+bench.setup.env(python=sys.argv[2])
+bench.setup.config()
+bench.setup.patches()
+PY
+        die 'Bench scaffolding failed.'
     SITE_DIR=$BENCH_DIR/sites/$SITE
-    [[ -x $BENCH_DIR/env/bin/python && -x $BENCH_DIR/env/bin/gunicorn ]]
-    [[ $(app_at "$BENCH_DIR/apps/frappe" git rev-parse HEAD) == "$rev" ]] ||
-        die 'Frappe revision differs from the verified branch revision.'
-    [[ $(app_at "$BENCH_DIR/apps/frappe" git symbolic-ref --short HEAD) == "version-$VERSION" ]]
-    REV[frappe]=$rev
+    prepare_python_and_apps
+    [[ -x $BENCH_DIR/env/bin/gunicorn ]] || die 'Gunicorn is missing from the Bench environment.'
     local chrome=''
     [[ $PDF != chromium ]] || chrome=$(pdf_executable)
     app_at "$BENCH_DIR" /usr/bin/python3 - "$SOCKET_FILE" "$WEB_WORKERS" "$BACK_WORKERS" "$SITE" "$chrome" <<'PY'
@@ -1405,7 +1490,7 @@ t.write_text(json.dumps(c, indent=2) + "\n")
 t.chmod(0o600)
 t.replace(p)
 PY
-    pass 'Bench initialized and checked against the verified Frappe revision.'
+    pass 'Bench initialized with verified applications and consistent dependencies.'
 }
 
 supervisor_program() {
@@ -1694,18 +1779,20 @@ site_check() {
 }
 
 check_app_constraints() {
-    local -a paths=("$BENCH_DIR/apps/frappe" frappe)
+    local -a paths=("${APP_SOURCE[frappe]}" frappe)
     local app
     for app in "${ORDER[@]}"; do paths+=("${APP_SOURCE[$app]}" "$app"); done
-    diagnostic_cmd 'Validate selected application versions' provision_at "$BENCH_DIR" 2m \
-        "$APP_HOME/.local/share/uv/tools/frappe-bench/bin/python" - \
-        "$BENCH_DIR/env/bin/python" "${paths[@]}" <<'PY'
+    filtered_cmd app_constraint_diagnostics 'Validate selected application versions' provision_at "$APP_HOME" 2m \
+        "$APP_HOME/.local/share/uv/tools/frappe-bench/bin/python" -I - \
+        "$APP_PYTHON" "$VERSION" "${paths[@]}" <<'PY'
 import ast, pathlib, subprocess, sys, tomllib
 from packaging.specifiers import SpecifierSet
+from packaging.version import InvalidVersion, Version
 
-python = subprocess.check_output([sys.argv[1], "-c", "import platform; print(platform.python_version())"], text=True).strip()
+python = subprocess.check_output([sys.argv[1], "-I", "-S", "-c",
+                                  "import platform; print(platform.python_version())"], text=True).strip()
 versions, specs = {}, {}
-for source, name in zip(sys.argv[2::2], sys.argv[3::2], strict=True):
+for source, name in zip(sys.argv[3::2], sys.argv[4::2], strict=True):
     root = pathlib.Path(source)
     path = root / name
     meta = root / "pyproject.toml"
@@ -1720,35 +1807,198 @@ for source, name in zip(sys.argv[2::2], sys.argv[3::2], strict=True):
                 version = node.value.value
     versions[path.name] = version
     requires = project.get("requires-python")
-    if requires and not SpecifierSet(requires).contains(python):
-        sys.exit(f"Python requirement for {path.name} is not satisfied by {python}.")
+    python_spec = SpecifierSet(requires) if requires else None
+    try:
+        version_label = str(Version(version)) if version else "unknown"
+    except (InvalidVersion, TypeError):
+        version_label = "unknown"
+    python_label = f" python {python_spec}" if python_spec else ""
+    print(f"OSDUO app {path.name} version {version_label}{python_label}")
+    if name == "frappe" and (not version or str(Version(version).major) != sys.argv[2]):
+        print("OSDUO reason unexpected_frappe_version", file=sys.stderr)
+        sys.exit(1)
+    if python_spec and not python_spec.contains(python):
+        print("OSDUO reason python_version_mismatch", file=sys.stderr)
+        sys.exit(1)
     specs[path.name] = data.get("tool", {}).get("bench", {}).get("frappe-dependencies", {})
 for app, deps in specs.items():
     for dep, required in deps.items():
         name = dep.rsplit("/", 1)[-1].removesuffix(".git").replace("-", "_").lower()
         version = versions.get(name)
-        if not version or not SpecifierSet(required).contains(version, prereleases=True):
-            sys.exit(f"Unresolved version requirement: {app} needs a compatible {name}.")
+        spec = SpecifierSet(required)
+        print(f"OSDUO app {app} requires {name} {spec}")
+        if not version or not spec.contains(version, prereleases=True):
+            print("OSDUO reason incompatible_application_version", file=sys.stderr)
+            sys.exit(1)
 PY
+}
+dependency_check() {
+    filtered_cmd dependency_diagnostics 'Check Python dependencies' provision_at "$BENCH_DIR" 2m \
+        "$RUNTIME/bin/uv" --offline pip check --python "$BENCH_DIR/env/bin/python" </dev/null
+}
+resolve_python_dependencies() {
+    local app
+    local -a editable=()
+    for app in frappe "${ORDER[@]}"; do editable+=(-e "$BENCH_DIR/apps/$app"); done
+    filtered_cmd dependency_diagnostics 'Resolve and install combined Python dependencies' \
+        provision_at "$BENCH_DIR" 30m "$RUNTIME/bin/uv" pip install --link-mode=copy \
+        --python "$BENCH_DIR/env/bin/python" "${editable[@]}" </dev/null
+}
+register_bench_apps() {
+    # Bench's sync() registers apps without resolving Python or reloading services.
+    # Keep the verified dependency order and Git metadata in its standard state files.
+    diagnostic_cmd 'Register prepared applications in Bench' provision_at "$BENCH_DIR" 2m \
+        "$APP_HOME/.local/share/uv/tools/frappe-bench/bin/python" -I - "$@" <<'PY'
+import json, pathlib, subprocess, sys
+from bench.bench import Bench
+
+bench = Bench(".")
+names = sys.argv[1:]
+bench.apps.sync()
+if set(bench.apps) != set(names):
+    raise ValueError("Unexpected Bench application registry")
+state_path = pathlib.Path(bench.apps.states_path)
+states = json.loads(state_path.read_text())
+for index, name in enumerate(names, start=1):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=pathlib.Path("apps") / name, text=True).strip()
+
+    states[name].update(idx=index, is_repo=True,
+                        resolution={"commit_hash": git("rev-parse", "HEAD"),
+                                    "branch": git("rev-parse", "--abbrev-ref", "HEAD")})
+pathlib.Path(bench.apps_txt).write_text("\n".join(names) + "\n")
+state_path.write_text(json.dumps(states, indent=4))
+PY
+}
+dependency_inventory() {
+    # Read the installed metadata without executing the app-owned interpreter,
+    # package imports, .pth files, or any application code.
+    provision_at "$BENCH_DIR" 2m /usr/bin/python3 -I -S - "$INSTALLED_PYTHON" "$@" <<'PY'
+import importlib.metadata as metadata
+import json, pathlib, re, sys, tomllib
+from urllib.parse import unquote, urlsplit
+
+def checked(pattern, value):
+    if not isinstance(value, str) or not re.fullmatch(pattern, value):
+        raise ValueError("Invalid inventory metadata")
+    return value
+
+def canonical(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+python, mode, release, uv, bench, *args = sys.argv[1:]
+checked(r"3\.[0-9]+\.[0-9]+", python)
+root = pathlib.Path.cwd()
+site_packages = root / "env/lib" / f"python{python.rsplit('.', 1)[0]}" / "site-packages"
+packages, editable_locations = {}, {}
+
+for dist in metadata.distributions(path=[str(site_packages)]):
+    name = canonical(checked(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", dist.metadata["Name"]))
+    if name in packages:
+        raise ValueError("Duplicate installed distribution")
+    row = {"name": name, "version": checked(r"[0-9][0-9A-Za-z.!+_-]{0,127}", dist.version)}
+    raw = dist.read_text("direct_url.json")
+    if raw:
+        source = json.loads(raw)
+        url = urlsplit(source["url"])
+        if "vcs_info" in source:
+            vcs = source["vcs_info"]
+            row["source"] = "vcs"
+            if vcs.get("vcs") == "git" and re.fullmatch(r"[0-9a-f]{40,64}", vcs.get("commit_id", "")):
+                row["git_revision"] = vcs["commit_id"]
+        elif url.scheme == "file":
+            editable = source.get("dir_info", {}).get("editable") is True
+            row["source"] = "local-editable" if editable else "local"
+            if editable and not url.netloc:
+                editable_locations[name] = pathlib.Path(unquote(url.path)).resolve()
+        else:
+            row["source"] = "direct"
+    else:
+        row["source"] = "index-or-wheel"
+    packages[name] = row
+
+def require_editable(name, expected):
+    if editable_locations.get(canonical(name)) != expected.resolve():
+        raise ValueError("Unexpected editable Python source")
+
+apps = []
+for name, revision, scope in zip(args[::3], args[1::3], args[2::3], strict=True):
+    checked(r"[a-z][a-z0-9_]{0,62}", name)
+    require_editable(name, root / "apps" / name)
+    apps.append({"name": name, "version": packages[canonical(name)]["version"],
+                 "revision": checked(r"[0-9a-f]{40}", revision),
+                 "scope": checked(r"site|bench", scope)})
+project = root / "apps/frappe/pyproject.toml"
+if project.is_file():
+    frappe = tomllib.loads(project.read_text())
+    flow = frappe.get("tool", {}).get("uv", {}).get("sources", {}).get("frappe-flow")
+    if isinstance(flow, dict) and "path" in flow and flow.get("editable") is True:
+        require_editable("frappe-flow", project.parent / flow["path"])
+if mode == "record":
+    print(json.dumps({"schema": 1, "installer": release, "python": python,
+                      "uv": checked(r"[0-9.]+", uv), "bench": checked(r"[0-9.]+", bench),
+                      "applications": apps, "packages": sorted(packages.values(), key=lambda p: p["name"])},
+                     indent=2, sort_keys=True))
+PY
+}
+inventory_apps() {
+    local mode=$1 uv=$2 bench=$3 app scope
+    local -a args=()
+    for app in frappe "${ORDER[@]}"; do
+        scope=bench
+        if [[ $app == frappe || ${ON_SITE[$app]} == yes ]]; then scope=site; fi
+        args+=("$app" "${REV[$app]}" "$scope")
+    done
+    dependency_inventory "$mode" "$RELEASE" "$uv" "$bench" "${args[@]}"
+}
+validate_editable_sources() {
+    diagnostic_cmd 'Verify installed editable sources' inventory_apps validate '' ''
+}
+write_dependency_record() {
+    local uv bench record
+    uv=$(provision_at "$BENCH_DIR" 30s "$RUNTIME/bin/uv" --version </dev/null) || return 1
+    [[ $uv == "uv $UV_VERSION" || $uv == "uv $UV_VERSION "* ]] || return 1
+    bench=$(provision_at "$BENCH_DIR" 30s "$APP_HOME/.local/bin/bench" --version </dev/null) || return 1
+    [[ $bench == "$BENCH_VERSION" ]] || return 1
+    record=$(inventory_apps record "$UV_VERSION" "$bench" 2>/dev/null) || return 1
+    [[ -n $record ]] || return 1
+    root_config 0600 "${LOG%/*}/python-dependencies.json" <<< "$record"
+}
+prepare_python_and_apps() {
+    local app
+    for app in frappe "${ORDER[@]}"; do
+        info "Preparing $(app_name "$app") at ${REV[$app]:0:12} in Bench."
+        app_at "$BENCH_DIR" mv -T -- "${APP_SOURCE[$app]}" "$BENCH_DIR/apps/$app" ||
+            die "Could not move the verified checkout for $app into Bench."
+    done
+    app_at "$APP_HOME" rmdir "$IMPORTS" || die 'Could not close the application staging directory.'
+    if [[ $VERSION == 16 ]]; then
+        diagnostic_cmd 'Check MariaDB build prerequisites' provision_at "$BENCH_DIR" 1m \
+            "$APP_HOME/.local/share/uv/tools/frappe-bench/bin/python" -I -c \
+            'from bench.utils.system import check_pkg_config; check_pkg_config()' </dev/null ||
+            die 'Bench MariaDB build prerequisites are unavailable.'
+    fi
+    resolve_python_dependencies || die 'Combined Python dependency resolution or installation failed. No site was created.'
+    register_bench_apps frappe "${ORDER[@]}" || die 'Bench application registration failed.'
+    for app in frappe "${ORDER[@]}"; do
+        if app_at "$BENCH_DIR" test -f "apps/$app/package.json"; then
+            diagnostic_cmd "Prepare JavaScript dependencies for $app" provision_at \
+                "$BENCH_DIR/apps/$app" 30m yarn install --check-files </dev/null ||
+                die "JavaScript dependency setup failed for $app."
+        fi
+        provision_at "$BENCH_DIR" 1m env/bin/python -I -c \
+            'import importlib.util,sys; sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)' "$app" </dev/null ||
+            die "Python package $app is not importable in Bench."
+    done
+    dependency_check || die 'Bench Python dependencies are inconsistent after preparation. No site was created.'
+    validate_editable_sources || die 'A selected application or local Frappe Flow source was not installed as declared.'
+    pass 'Combined Python dependencies, Bench registration and JavaScript preparation verified before site creation.'
 }
 install_apps() {
     local app expected
     local -a installed=(frappe)
-    check_app_constraints || die 'Selected refs do not satisfy declared application constraints.'
-    for app in "${ORDER[@]}"; do
-        info "Preparing $(app_name "$app") in Bench."
-        app_at "$BENCH_DIR" mv -T -- "${APP_SOURCE[$app]}" "$BENCH_DIR/apps/$app"
-        install_bench_command "Prepare dependencies for $app" setup requirements "$app" ||
-            die "Bench dependency setup failed for $app."
-        app_at "$BENCH_DIR" grep -Fxq "$app" sites/apps.txt || die "Bench did not register $app."
-        provision_at "$BENCH_DIR" 1m env/bin/python -c \
-            'import importlib.util,sys; sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)' "$app" </dev/null ||
-            die "Python package $app is not importable in Bench."
-    done
-    app_at "$APP_HOME" rmdir "$IMPORTS"
-    diagnostic_cmd 'Check Python dependencies' provision_at "$BENCH_DIR" 2m \
-        uv pip check --python "$BENCH_DIR/env/bin/python" </dev/null ||
-        die 'Installed Python dependencies are inconsistent; review the selected app requirements.'
+    dependency_check || die 'Bench Python dependencies changed after preparation; site app installation was stopped.'
+    validate_editable_sources || die 'Bench Python sources changed after preparation; site app installation was stopped.'
     if (( ${#ORDER[@]} )); then
         # The core-only bootstrap leaves a module-to-app map cached. Reopen
         # subsequent site commands with the newly registered Bench app set.
@@ -2574,6 +2824,7 @@ finish_validation() {
     check 'Python, Node.js, Yarn, Bench and uv versions' validate_versions
     check 'Bench on PATH after a fresh login' host_cmd runuser -l "$APP_USER" -c 'command -v bench && bench --version'
     check 'Application revisions, refs and clean Git remotes' validate_revisions
+    check 'Final Python dependency consistency' dependency_check
     check 'Site permissions, MariaDB access and exact installed app list' site_check "${EXPECTED_APPS[@]}"
     check 'MariaDB runtime security and configuration' validate_database
     check 'Redis cache version, protection and PING' validate_redis 13000
@@ -2603,6 +2854,9 @@ finish_validation() {
         warn 'Installer did not configure UFW; ensure equivalent network restrictions.'
     fi
     check 'Temporary credential artifacts and package service policy removed' temporary_clean
+    if (( FAILURES == 0 )); then
+        check 'Protected Python dependency inventory recorded' write_dependency_record
+    fi
     info 'Recording listeners, load and memory/disk details in the restricted log.'
     for report in 'ss -lnt' 'getconf _NPROCESSORS_ONLN' 'uptime' 'df -h / /home /var' 'free -h' 'swapon --show'; do
         host_cmd bash -c "$report"
@@ -2618,6 +2872,7 @@ finish_validation() {
     info 'Also verify reboot persistence, firewall reachability and client TLS trust.'
     (( FAILURES == 0 )) || die 'One or more acceptance checks failed.'
     pass 'Installation checks passed.'
+    label 'Python dependency inventory' "${LOG%/*}/python-dependencies.json"
     label 'Sign-in URL' "$scheme://$SITE"
     label 'Frappe account' Administrator
 }

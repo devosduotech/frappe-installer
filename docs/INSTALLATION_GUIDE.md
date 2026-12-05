@@ -1,6 +1,6 @@
 # Installation guide
 
-`1.0.0-rc.7` is the recommended installer for development and testing servers, subject to pending live VM acceptance. Confirm `./install.sh --version` before starting the T02 acceptance run.
+`1.0.0-rc.8` is the current development release candidate. Confirm `./install.sh --version` before starting a [clean-VM acceptance run](TEST_RESULTS.md#rc-055--rc7-failure-and-rc8-verification). No RC.8 clean-VM result is recorded yet.
 
 ## Prepare a clean VM
 
@@ -37,6 +37,8 @@ The installer groups configuration into nine numbered sections and installation 
 5. Review the plan and preflight, then type `INSTALL`. Use a password manager to supply the hidden Frappe Administrator password. The later Linux account stage runs `passwd` for the displayed application username, with interactive entry and confirmation. That separate password is for Linux login and authorized sudo, not Frappe or MariaDB. Private GitHub credentials are prompted during Git preflight, before Bench or the site is created.
 6. After expected input (including optional supplemental swap approval and private Git credentials), provisioning commands do not take input or ask for sudo. Keep the session open and consult the root-only `/var/log/osduo-frappe/install.log` if a stage fails. The log records sanitized failure details rather than dumping command output that may contain credentials. Progress labels and `NO_COLOR=1` work as before. If HTTPS was selected, issuance, a trusted local TLS ping and a staging renewal dry-run must all pass. While initial issuance is pending, the HTTP app is available only on loopback; the public ACME path remains reachable.
 
+From RC.8, Stage 07 verifies all app checkouts, including Framework. Stage 09 initializes the Bench environment, resolves all selected Python apps together, registers them and prepares JavaScript dependencies. A failed dependency check stops before the site database is created at Stage 10; MariaDB itself and the partially prepared Bench can already exist. Stage 10 still starts Bench Redis before bootstrapping the site. Stage 11 rechecks Python dependencies, installs site-selected apps, then builds assets and migrates.
+
 ## Swap behavior
 
 The default target is 4096 MiB. Active swap at target or up to 5% below it is accepted without warning or extra allocation. For example, 3914 MiB is accepted for a 4096 MiB target. With a larger deficit, the installer offers to add **only the deficit** (plus page rounding and swap metadata) as a `0600` file. The default answer is no. Allocation requires ext4, no collision/symlink or competing entry for the supplemental path, and at least 12 GiB free afterward. Existing files, partitions, and their `fstab` entries are preserved. The installer verifies active capacity and adds one persistent entry when successful. A target of zero leaves swap allocation unchanged; the swap stage still configures `vm.swappiness=10`. Plan mode only describes these decisions.
@@ -44,6 +46,8 @@ The default target is 4096 MiB. Active swap at target or up to 5% below it is ac
 ## After a successful run
 
 Sign in at the reported URL as `Administrator`. Verify a second SSH session, browser login, document PDF generation, authorized/unauthorized private attachments and realtime behavior. Reboot a test VM and repeat basic checks. If you chose HTTP only, **do not send credentials over an untrusted network**; use an isolated network or a [trusted HTTPS edge](ADMINISTRATION_MANUAL.md#using-an-existing-reverse-proxy).
+
+Successful validation writes `/var/log/osduo-frappe/python-dependencies.json` (`root:root`, mode `0600` in a `0700` directory). It records the interpreter, uv and Bench versions, app scope and verified commits, and installed Python distributions. It contains no source URLs, local source paths or site identifiers. Keep the inventory with the installation evidence; it does not pin branches, registry contents, build inputs or future upgrades.
 
 If a required check fails, keep the log and snapshot. See [troubleshooting](TROUBLESHOOTING.md) before making changes. The installer leaves partial installations in place for diagnosis and will refuse to overwrite them.
 

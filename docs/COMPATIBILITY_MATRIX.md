@@ -37,6 +37,8 @@ The reviewed v15 URL function falls back to `webserver_port` regardless of devel
 
 Refs and dependencies were checked against upstream READMEs, package metadata and hooks. For example, CRM `main` targets v15/v16 while `develop` targets a newer major; Helpdesk `main` requires Telephony; Insights `version-3` declares Frappe ≥15 and <18. Declared minimum patch versions can advance on independently moving branches. The installer verifies remote refs, resolves the dependency graph and rejects incompatible declared versions before app installation; this is not evidence that every combination works.
 
+RC.8 additionally resolves Python dependencies across Framework plus **all** selected apps on the target interpreter. Frappe v16's declared editable `frappe-flow` source is verified against the Framework checkout when that declaration is present. Branch heads, Python/Node patch releases and package indexes can change; a successful installation inventory is evidence of one result, not a supported lockfile or a guarantee about later installations.
+
 Business Connect is v16 + CRM + the supplied private or public app; ERPNext/HRMS are not included. That custom app must declare dependencies compatible with this profile. Custom code and packages are not certified by this matrix.
 
 ## Deployment decisions

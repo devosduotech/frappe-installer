@@ -26,7 +26,7 @@ export PATH="$HOME/.local/bin:/opt/osduo-frappe/bin:$PATH"
 SH
 chmod 0700 "$APP_HOME"
 stage 6
-validate_pdf_runtime
+if [[ ${OSDUO_TEST_DEPENDENCIES_ONLY:-no} != yes ]]; then validate_pdf_runtime; fi
 install_runtimes
 stage 7
 standard_matrix
@@ -35,6 +35,16 @@ case $PROFILE in
     5) add_standard hrms; add_standard india_compliance ;;
 esac
 prepare_app_repos
+if [[ ${OSDUO_TEST_DEPENDENCIES_ONLY:-no} == yes ]]; then
+    stage 9
+    init_bench
+    validate_revisions
+    write_dependency_record
+    [[ $(stat -c '%U:%G:%a' "${LOG%/*}/python-dependencies.json") == root:root:600 ]]
+    jq '{python, uv, bench, applications, packages: (.packages | length)}' "${LOG%/*}/python-dependencies.json"
+    pass 'Bench and combined dependencies verified before site/database provisioning.'
+    exit 0
+fi
 
 # Containers have no systemd. Run the packaged services directly, inside this
 # container only, and retain the installer's normal DB and Redis checks.

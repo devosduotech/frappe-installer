@@ -36,9 +36,11 @@ mock_root_owner() {
 bash -n "$INSTALLER"
 bash -n "$ROOT/tests/validate.sh"
 bash -n "$ROOT/tests/integration-bootstrap.sh"
+bash -n "$ROOT/tests/dependency-resolution.sh"
 "${SHELLCHECK:-shellcheck}" "$INSTALLER"
 "${SHELLCHECK:-shellcheck}" "$ROOT/tests/validate.sh"
 "${SHELLCHECK:-shellcheck}" "$ROOT/tests/integration-bootstrap.sh"
+"${SHELLCHECK:-shellcheck}" "$ROOT/tests/dependency-resolution.sh"
 pass 'Bash syntax and ShellCheck'
 
 python3 - "$INSTALLER" <<'PY'
@@ -265,7 +267,7 @@ reject has "$WORK/plan" 'fixture-password'
 row "$WORK/plan" 'Custom app: replacement_app' main
 reject bash "$INSTALLER" --plan --target 22.04 >/dev/null
 reject bash "$INSTALLER" --target 24.04 >/dev/null
-expect test "$(bash "$INSTALLER" --version)" = 1.0.0-rc.7
+expect test "$(bash "$INSTALLER" --version)" = 1.0.0-rc.8
 expect test "$(find "$WORK/alone" -mindepth 1 | wc -l)" -eq 1
 pass 'Standalone, ERPNext/HRMS, Business Connect and multiple custom plan paths; no installer side effects'
 
@@ -300,7 +302,7 @@ for group in Platform 'Site configuration' Applications 'Runtime components' 'Re
     grep -Fxq -- "$group" "$WORK/plan"
 done
 has "$WORK/plan" ' OSDuo Frappe Installer'
-has "$WORK/plan" 'Version 1.0.0-rc.7 | '
+has "$WORK/plan" 'Version 1.0.0-rc.8 | '
 has "$WORK/plan" '  4. OSDuo Business Connect (v16 only)'
 has "$WORK/plan" '  5. Custom application selection'
 has "$WORK/prompts" 'Invalid selection. Business Connect requires Frappe v16.'
@@ -339,7 +341,10 @@ pass 'Numbered sections, spaced and vertical choices, human app names, retries a
         if [[ ${BLOCK_DB:-no} == yes ]]; then die 'Fixture rejected database authentication.'; fi
         info "FIXTURE database $STEP"
     }
-    init_bench() { info "FIXTURE bench $STEP"; }
+    init_bench() {
+        if [[ ${BLOCK_DEPS:-no} == yes ]]; then die 'Fixture rejected Python dependencies.'; fi
+        info "FIXTURE bench $STEP"
+    }
     start_redis() { info "FIXTURE redis $STEP"; }
     create_database() { info "FIXTURE site database $STEP"; }
     bootstrap_site() { info "FIXTURE site $STEP"; }
@@ -370,6 +375,11 @@ pass 'Numbered sections, spaced and vertical choices, human app names, retries a
     if (BLOCK_DB=yes; execute_installation) > "$WORK/stages"; then fail 'Execution proceeded after database rejection'; fi
     has "$WORK/stages" 'FAIL  Fixture rejected database authentication.'
     reject has "$WORK/stages" '[09/14]'
+    if (BLOCK_DEPS=yes; execute_installation) > "$WORK/stages"; then fail 'Execution proceeded after dependency rejection'; fi
+    has "$WORK/stages" '[09/14] Bench initialization and dependency preparation'
+    has "$WORK/stages" 'FAIL  Fixture rejected Python dependencies.'
+    reject has "$WORK/stages" 'FIXTURE site database'
+    reject has "$WORK/stages" 'FIXTURE redis'
 )
 pass 'Actual execution stage order, HTTP/HTTPS branches and early failure reporting'
 
@@ -657,6 +667,13 @@ fi
     reject has "$LOG" abc123
     reject has "$LOG" private-fixture
     reject has "$WORK/safe.out" abc123
+    failed_filter() { cat >/dev/null; return 73; }
+    rc=0
+    filtered_cmd failed_filter 'Two failures' shell_failure > "$WORK/safe.out" || rc=$?
+    expect test "$rc" = 42
+    has "$WORK/safe.out" 'diagnostic filter (exit 73)'
+    has "$WORK/safe.out" 'Two failures (exit 42)'
+    reject has "$WORK/safe.out" abc123
 
     APP_USER=$(id -un) BENCH_DIR=$WORK SITE=fixture.example.org DB_NAME=fixture DB_SOCKET=/fake.sock VERSION=15
     install() { command install -d -m 0700 "${*: -1}"; }
@@ -728,24 +745,26 @@ pass 'Root provisioning SQL failure stops before temporary client creation'
     # shellcheck source=install.sh
     source "$INSTALLER"
     ORDER=(erpnext hrms india_compliance)
-    declare -A ON_SITE=([erpnext]=yes [hrms]=yes [india_compliance]=yes)
-    declare -A APP_SOURCE=([erpnext]=/fake/erpnext [hrms]=/fake/hrms [india_compliance]=/fake/india_compliance)
-    BENCH_DIR=$WORK APP_HOME=$WORK IMPORTS=$WORK/imports SITE=fixture.example.org LOG=$WORK/app-install.log
-    check_app_constraints() { return 0; }
+    declare -A ON_SITE=([erpnext]=yes [hrms]=yes [india_compliance]=no)
+    BENCH_DIR=$WORK SITE=fixture.example.org LOG=$WORK/app-install.log
+    dependency_check() { printf '%s\n' 'Check Python dependencies' >> "$WORK/app-order"; }
+    validate_editable_sources() { return 0; }
     app_at() {
         if [[ $2 == find ]]; then printf 'sites/assets/frappe/dist/fixture.css\n'; fi
     }
-    provision_at() { return 0; }
     site_check() { printf 'verified %s\n' "$*" >> "$WORK/app-order"; }
     install_bench_command() {
         printf '%s\n' "$1" >> "$WORK/app-order"
     }
     install_apps >/dev/null
-    expect test "$(head -n 5 "$WORK/app-order")" = \
-        $'Prepare dependencies for erpnext\nPrepare dependencies for hrms\nPrepare dependencies for india_compliance\nInvalidate module cache after Bench registration\nInstall erpnext on site'
-    has "$WORK/app-order" 'verified frappe erpnext hrms india_compliance'
+    expect test "$(head -n 3 "$WORK/app-order")" = \
+        $'Check Python dependencies\nInvalidate module cache after Bench registration\nInstall erpnext on site'
+    has "$WORK/app-order" 'verified frappe erpnext hrms'
+    reject has "$WORK/app-order" 'Install india_compliance on site'
 )
 pass 'Dependencies and module cache refresh precede site app installation'
+
+bash "$ROOT/tests/dependency-resolution.sh" "$WORK/dependencies"
 
 (
     # shellcheck source=install.sh

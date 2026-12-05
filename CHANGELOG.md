@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.0-rc.8 — RC-055 dependency resolution; clean-VM acceptance pending
+
+- **Fixed:** RC.7 failed at Stage 11 on Ubuntu 26.04 Minimal, Frappe v16, ERPNext + HRMS, Production. Resolving apps separately let `holidays 0.110` select `python-dateutil 4.0.0`, outside the constraints imposed by Frappe and botocore. The proposed repair was dry-run only.
+- **Changed:** Verify and stage Framework and the selected apps, create an empty Bench environment, then jointly resolve and install all editable apps (including Bench-only apps). Use Bench registration and the same Yarn command without a subsequent per-app Python install. Check dependencies before creating the site, before site app hooks, and during final validation. There is no hardcoded `holidays` or `python-dateutil` pin.
+- **Added:** Sanitized UV diagnostics and a root-only JSON inventory with runtime versions, app versions and verified commits, and installed packages and source types. It omits source URLs and is not a reproducibility guarantee.
+- **Validation:** See [RC.8 test results and clean-VM retest procedure](docs/TEST_RESULTS.md#rc-055--rc7-failure-and-rc8-verification). T01 and T04 retain their historical acceptance scope.
+
 ## v1.0.0-rc.7 — RC-054 development-validated; live VM acceptance pending
 
 - Include `nano` in the common APT dependencies on both supported Ubuntu releases, with no extra installation stage, prompt or installer-managed editor selection.

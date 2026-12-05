@@ -8,19 +8,25 @@ Choose `auto` for a single identifiable top-level Python package with `hooks.py`
 
 Bench-only selection registers the app and prepares its Python/JS dependencies and assets; it does not call `install-app` for that site. Review package build code and hooks even for Bench-only apps. Apps share the same application account and environment; only install code you would trust with the site's database and credentials.
 
+From RC.8, **every** selected app participates in the same Python resolution, including Bench-only apps. Normal runtime metadata, markers, direct references and applicable uv source declarations are passed to uv from the individual editable projects. Dev groups/extras are not added automatically. If the set is unsatisfiable, use compatible reviewed application refs or fix the conflicting upstream requirements; selecting Bench-only does not isolate a package.
+
 ## Private GitHub repositories
 
 - Prefer a short-lived fine-grained PAT with **Contents: Read-only** on the selected repositories (Metadata read access is implicit). A classic PAT for private repositories generally requires the `repo` scope. Organization approval or SAML SSO authorization may also be required.
 - The repository URL is visible while you type it, but is omitted from the installer summary and logs. The PAT prompt remains hidden. Do not put a token in the URL or supply it on the command line. Avoid recording or sharing terminal transcripts that show private repository names.
 - On installation, the helper only answers HTTPS `github.com` for the selected repository path and ignores store/erase requests. Git's normal TLS verification is kept and redirects are disabled for these operations. The temporary credential is provided to Git running as the application user and removed immediately after cloning, before Bench prepares app packages. The remote stays clean. No PAT is retained for subsequent updates.
+- The helper is **not** forwarded to Python or JavaScript installers, including to a transitive private Git dependency. Do not embed credentials in dependency URLs or package metadata. Declare an approved accessible source, or arrange a separately reviewed deployment procedure for authenticated dependency registries.
 
 ## Add or update after installation
 
 Stage changes and verify backup/rollback before touching a live site. Use the app user's login (`sudo -iu frappe`) and its Bench. For public additions, for example:
 
+Bench's post-install administrative commands are unchanged. `bench get-app`, `bench setup requirements` and `bench update` may resolve packages separately; the installer's combined-resolution checks do not automatically apply to those commands. Rehearse a compatible set on a clone and run `uv pip check --python "$PWD/env/bin/python"` after dependency preparation and **before** any site application install or migration.
+
 ```bash
 cd ~/frappe-bench
 bench get-app --branch main https://github.com/example-org/example-app.git
+uv pip check --python "$PWD/env/bin/python"
 bench --site frappe.example.org install-app example_app
 bench build --force
 bench --site frappe.example.org migrate
@@ -35,6 +41,7 @@ GIT_TERMINAL_PROMPT=1 git -c credential.helper= -c credential.useHttpPath=true \
   -c http.followRedirects=false -c http.sslVerify=true clone --origin upstream \
   --branch main https://github.com/example-org/example-app.git apps/example_app
 bench setup requirements example_app
+uv pip check --python "$PWD/env/bin/python"
 bench --site frappe.example.org install-app example_app
 ```
 
@@ -48,6 +55,7 @@ git log --oneline HEAD..FETCH_HEAD
 git merge --ff-only FETCH_HEAD
 cd ~/frappe-bench
 bench setup requirements example_app
+uv pip check --python "$PWD/env/bin/python"
 bench build --force
 bench --site frappe.example.org migrate
 bench --site frappe.example.org clear-cache

@@ -2,7 +2,7 @@
 
 An interactive, standalone Bash installer for Frappe Framework v15 and v16 on **fresh, dedicated Ubuntu Server 24.04 or 26.04 LTS amd64 VMs**. It sets up one site with MariaDB, Bench-managed Redis, Supervisor and Nginx. ERPNext and other apps are optional.
 
-**Recommended installer for development and testing servers:** `v1.0.0-rc.7`, subject to pending live VM acceptance. It adds `nano` as a standard administrative utility. **T01 passed on RC.5; T04 passed on RC.6.** Next: T02 on RC.7 with Ubuntu 24.04 Minimal, Frappe v16, ERPNext and HRMS. See [test results](docs/TEST_RESULTS.md) for acceptance scope. Do not use the installer to upgrade, repair, or add a site to an existing server.
+**Current development release candidate: `v1.0.0-rc.8`.** It resolves Python dependencies for all selected apps together and verifies the environment before creating the site. Clean-VM acceptance is pending. **T01 passed on RC.5; T04 passed on RC.6.** See [test results](docs/TEST_RESULTS.md) for the RC.7 failure and RC.8 retest plan. Do not use the installer to upgrade, repair, or add a site to an existing server.
 
 | Profile | What goes on the site |
 |---|---|
@@ -34,4 +34,4 @@ sudo ./install.sh
 
 Restoring to an existing site? Follow the [Bench restore procedure for socket-authenticated MariaDB](docs/DATABASE_RESTORATION.md); do not rerun the installer.
 
-Run `./tests/validate.sh` for non-destructive development checks (Bash, ShellCheck, Python 3.11+, Git and jq). No installer checkout, automation platform, or extra files are needed at runtime. Licensed under [MIT](LICENSE).
+Run `./tests/validate.sh` for non-destructive development checks (Bash, ShellCheck, Python 3.11+, Git, jq and uv). On success, the installer writes a root-only dependency inventory alongside the installation log. It records what was installed, not a lockfile. No installer checkout, automation platform, or extra files are needed at runtime. Licensed under [MIT](LICENSE).
